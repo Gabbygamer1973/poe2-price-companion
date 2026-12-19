@@ -326,6 +326,53 @@ Item Level: 21
         self.assertEqual(ms["id"], "explicit.stat_2250533757")
         self.assertEqual(ms["value"]["max"], 20)
 
+    def test_item_class_decoded_from_poe2_cdn_icon_url(self):
+        boots = MyListing(
+            listing_id="ph1",
+            display_name="Pandemonium Hoof (Gilt Leggings)",
+            name="Pandemonium Hoof",
+            base_type="Gilt Leggings",
+            rarity="Rare",
+            amount=6.0,
+            currency="exalted",
+            stash_name="1",
+            method="psapi",
+            indexed="2026-12-19T20:00:00Z",
+            item_level=79,
+            raw_item={
+                "name": "Pandemonium Hoof",
+                "baseType": "Gilt Leggings",
+                "frameType": 2,
+                "icon": "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQXJtb3Vycy9Cb290cy9CYXNldHlwZXMvQm9vdHNJbnRTdHIwNSIsInciOjIsImgiOjIsInNjYWxlIjoxLCJyZWFsbSI6InBvZTIifV0/0df385334f/BootsIntStr05.png",
+            },
+        )
+        dagger = MyListing(
+            listing_id="hb1",
+            display_name="Maelstrom Thirst (Hexed Blade)",
+            name="Maelstrom Thirst",
+            base_type="Hexed Blade",
+            rarity="Rare",
+            amount=1.0,
+            currency="exalted",
+            stash_name="1",
+            method="psapi",
+            indexed="2026-12-19T20:00:00Z",
+            item_level=70,
+            raw_item={
+                "name": "Maelstrom Thirst",
+                "baseType": "Hexed Blade",
+                "frameType": 2,
+                "icon": "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvV2VhcG9ucy9PbmVIYW5kV2VhcG9ucy9EYWdnZXJzL0Jhc2V0eXBlcy9EYWdnZXIwMiIsInciOjEsImgiOjMsInNjYWxlIjoxLCJyZWFsbSI6InBvZTIifV0/9504f9904b/Dagger02.png",
+            },
+        )
+        p_boots = parsed_item_from_my_listing(boots)
+        p_dagger = parsed_item_from_my_listing(dagger)
+        assert p_boots is not None and p_dagger is not None
+        self.assertEqual(p_boots.item_class, "Boots")
+        self.assertEqual(p_boots.trade_category, "armour.boots")
+        self.assertEqual(p_dagger.item_class, "Daggers")
+        self.assertEqual(p_dagger.trade_category, "weapon.dagger")
+
 
 if __name__ == "__main__":
     unittest.main()

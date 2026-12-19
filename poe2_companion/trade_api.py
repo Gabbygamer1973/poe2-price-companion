@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
@@ -147,7 +148,9 @@ def parsed_item_from_my_listing(ml: MyListing) -> Optional[ParsedItem]:
     rarity = ml.rarity or FRAME_TYPE_TO_RARITY.get(int(raw.get("frameType", 2)), "Rare")
     base_type = str(raw.get("baseType") or raw.get("typeLine") or ml.base_type or ml.display_name)
     name = str(raw.get("name") or ml.name or base_type)
-    item_class = _guess_item_class(base_type, rarity)
+    item_class = _item_class_from_icon_url(str(raw.get("icon") or "")) or _guess_item_class(
+        base_type, rarity
+    )
 
     lines: List[str] = [f"Item Class: {item_class}", f"Rarity: {rarity}"]
     if name and name != base_type and rarity.lower() in {"rare", "unique"}:
@@ -230,6 +233,71 @@ def parsed_item_from_my_listing(ml: MyListing) -> Optional[ParsedItem]:
     )
 
 
+def _item_class_from_icon_url(icon_url: str) -> Optional[str]:
+    """Extract the exact PoE 2 Item Class from the Base64 metadata in GGG's CDN icon URL."""
+    if not icon_url or "/gen/image/" not in icon_url:
+        return None
+    try:
+        b64_part = icon_url.split("/gen/image/", 1)[1].split("/", 1)[0]
+        # Add missing base64 padding if needed
+        pad = (-len(b64_part)) % 4
+        decoded = base64.urlsafe_b64decode(b64_part + ("=" * pad)).decode("utf-8", errors="ignore")
+        payload = json.loads(decoded)
+        path_str = ""
+        if isinstance(payload, list):
+            for elem in payload:
+                if isinstance(elem, dict) and isinstance(elem.get("f"), str):
+                    path_str = elem["f"]
+                    break
+        if not path_str:
+            return None
+        low = path_str.lower()
+        icon_rules = (
+            ("/armours/boots/", "Boots"),
+            ("/armours/gloves/", "Gloves"),
+            ("/armours/helmets/", "Helmets"),
+            ("/armours/bodyarmours/", "Body Armours"),
+            ("/armours/bucklers/", "Bucklers"),
+            ("/armours/shields/", "Shields"),
+            ("/armours/foci/", "Foci"),
+            ("/armours/focus/", "Foci"),
+            ("/quivers/", "Quivers"),
+            ("/rings/", "Rings"),
+            ("/amulets/", "Amulets"),
+            ("/belts/", "Belts"),
+            ("/daggers/", "Daggers"),
+            ("/claws/", "Claws"),
+            ("/onehandswords/", "One Hand Swords"),
+            ("/onehandaxes/", "One Hand Axes"),
+            ("/onehandmaces/", "One Hand Maces"),
+            ("/wands/", "Wands"),
+            ("/sceptres/", "Sceptres"),
+            ("/spears/", "Spears"),
+            ("/flails/", "Flails"),
+            ("/crossbows/", "Crossbows"),
+            ("/bows/", "Bows"),
+            ("/quarterstaves/", "Quarterstaves"),
+            ("/warstaves/", "Quarterstaves"),
+            ("/staves/", "Staves"),
+            ("/twohandswords/", "Two Hand Swords"),
+            ("/twohandaxes/", "Two Hand Axes"),
+            ("/twohandmaces/", "Two Hand Maces"),
+            ("/jewels/", "Jewels"),
+            ("/currency/", "Stackable Currency"),
+            ("/gems/", "Skill Gems"),
+        )
+        for token, cls_name in icon_rules:
+            if token in low:
+                return cls_name
+        if "/maps/" in low:
+            return "Tablets" if "tablet" in low else "Waystones"
+        if "/flasks/" in low:
+            return "Charms" if "charm" in low else "Life Flasks"
+    except Exception:
+        return None
+    return None
+
+
 def _guess_item_class(base_type: str, rarity: str) -> str:
     low = base_type.lower()
     if rarity.lower() == "currency":
@@ -246,6 +314,9 @@ def _guess_item_class(base_type: str, rarity: str) -> str:
         ("sandals", "Boots"),
         ("slippers", "Boots"),
         ("shoes", "Boots"),
+        ("leggings", "Boots"),
+        ("sabatons", "Boots"),
+        ("sollerets", "Boots"),
         ("gloves", "Gloves"),
         ("gauntlets", "Gloves"),
         ("mitts", "Gloves"),
