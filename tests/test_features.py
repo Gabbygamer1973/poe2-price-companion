@@ -184,5 +184,71 @@ Item Level: 81
         self.assertEqual(len(parsed.mods), 2)
 
 
+    def test_parsed_item_from_my_listing_poe2_dict_mods(self):
+        ml = MyListing(
+            listing_id="rk1",
+            display_name="Rift Keep (Adorned Coat)",
+            name="Rift Keep",
+            base_type="Adorned Coat",
+            rarity="Rare",
+            amount=4.0,
+            currency="divine",
+            stash_name="Market",
+            method="merchant",
+            indexed="2026-12-19T19:00:00Z",
+            item_level=82,
+            raw_item={
+                "name": "Rift Keep",
+                "baseType": "Adorned Coat",
+                "frameType": 2,
+                "explicitMods": [
+                    {
+                        "description": "+261 to [Evasion] Rating",
+                        "domain": "explicit",
+                        "hash": "stat.explicit.stat_53045048",
+                    },
+                    {
+                        "description": "+46 to [Spirit|Spirit]",
+                        "domain": "explicit",
+                        "hash": "stat.explicit.stat_3981240776",
+                    },
+                    {
+                        "description": "+33% to [Resistances|Lightning Resistance]",
+                        "domain": "explicit",
+                        "hash": "stat.explicit.stat_1671376347",
+                    },
+                    {
+                        "description": "84% increased [Evasion|Evasion] Rating",
+                        "domain": "desecrated",
+                        "hash": "stat.desecrated.stat_124859000",
+                    },
+                ],
+                "runeMods": [
+                    {
+                        "description": "+12 to [Dexterity|Dexterity]",
+                        "domain": "rune",
+                        "hash": "stat.rune.stat_3261801346",
+                    }
+                ],
+            },
+        )
+        parsed = parsed_item_from_my_listing(ml)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed.item_class, "Body Armours")
+        enabled = [m for m in parsed.mods if m.enabled]
+        self.assertEqual(len(enabled), 4)
+        self.assertEqual(enabled[0].text, "+261 to Evasion Rating")
+        self.assertEqual(enabled[0].stat_id, "explicit.stat_53045048")
+        self.assertEqual(enabled[1].text, "+46 to Spirit")
+        self.assertEqual(enabled[1].stat_id, "explicit.stat_3981240776")
+        self.assertEqual(enabled[3].kind, "desecrated")
+        self.assertEqual(enabled[3].stat_id, "desecrated.stat_124859000")
+        # Rune mod should be parsed cleanly and disabled by default
+        rune_mods = [m for m in parsed.mods if m.kind == "rune"]
+        self.assertEqual(len(rune_mods), 1)
+        self.assertFalse(rune_mods[0].enabled)
+
+
 if __name__ == "__main__":
     unittest.main()

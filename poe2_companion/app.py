@@ -1608,7 +1608,9 @@ class PoE2CompanionApp:
         parsed = parse_item_text(raw_text)
         if parsed is None:
             return None
+        return self.ingest_parsed_item(parsed)
 
+    def ingest_parsed_item(self, parsed: ParsedItem) -> QueueEntry:
         # Deduplicate already-queued identical copy
         for existing in self.entries:
             if existing.item.fingerprint == parsed.fingerprint:
@@ -2197,7 +2199,7 @@ class PoE2CompanionApp:
             self._set_status("Could not parse this listing for re-pricing.")
             return
         self._switch_tab("queue")
-        self.ingest_item_text(parsed.raw_text)
+        self.ingest_parsed_item(parsed)
 
     # ------------------------------------------------------------------
     # Queue & Inspector Rendering

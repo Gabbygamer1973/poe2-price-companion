@@ -31,6 +31,8 @@ HIGH_VALUE_MOD_KEYWORDS = (
     "spirit",
     "maximum life",
     "maximum energy shield",
+    "evasion rating",
+    "armour",
     "maximum mana",
     "critical hit chance",
     "critical damage bonus",
@@ -46,6 +48,18 @@ HIGH_VALUE_MOD_KEYWORDS = (
     "all elemental resistances",
     "rarity of items found",
     "all attributes",
+    "to strength",
+    "to dexterity",
+    "to intelligence",
+)
+
+LOW_VALUE_MOD_KEYWORDS = (
+    "attribute requirements",
+    "light radius",
+    "thorns",
+    "reflects",
+    "stun recovery",
+    "reduced requirements",
 )
 
 
@@ -115,14 +129,20 @@ FRAME_TYPE_TO_RARITY: Dict[int, str] = {
 }
 
 
+POE2_MARKUP_RE = re.compile(r"\[(?:[^|\]]+\|)?([^\]]+)\]")
+
+
+def _clean_poe2_markup(text: str) -> str:
+    """Strip PoE 2 trade JSON markup like '[Resistances|Lightning Resistance]' -> 'Lightning Resistance'."""
+    return POE2_MARKUP_RE.sub(r"\1", text).strip()
+
+
 def parsed_item_from_my_listing(ml: MyListing) -> Optional[ParsedItem]:
-    """Convert a fetched trade listing into a synthetic Ctrl+C text and ParsedItem for re-pricing."""
+    """Convert a fetched trade2 listing (dict or string mods) into a ParsedItem for accurate re-pricing."""
     raw = ml.raw_item or {}
     rarity = ml.rarity or FRAME_TYPE_TO_RARITY.get(int(raw.get("frameType", 2)), "Rare")
     base_type = str(raw.get("baseType") or raw.get("typeLine") or ml.base_type or ml.display_name)
     name = str(raw.get("name") or ml.name or base_type)
-
-    # Infer a sensible Item Class from baseType/rarity so category filters work accurately
     item_class = _guess_item_class(base_type, rarity)
 
     lines: List[str] = [f"Item Class: {item_class}", f"Rarity: {rarity}"]
@@ -134,40 +154,65 @@ def parsed_item_from_my_listing(ml: MyListing) -> Optional[ParsedItem]:
         lines.append(f"Item Level: {ml.item_level}")
         lines.append("--------")
 
-    def _add_mod_group(key: str, suffix: str) -> None:
+    extracted_mods: List[ParsedMod] = []
+
+    def _collect_group(key: str, default_kind: str) -> None:
         mods_raw = raw.get(key) or []
-        if mods_raw:
-            for m in mods_raw:
-                lines.append(f"{m}{suffix}" if suffix else str(m))
+        if not mods_raw:
+            return
+        added_line = False
+        for entry in mods_raw:
+            stat_id: Optional[str] = None
+            kind = default_kind
+            if isinstance(entry, dict):
+                desc = _clean_poe2_markup(str(entry.get("description") or ""))
+                if not desc:
+                    continue
+                domain = str(entry.get("domain") or "").lower().strip()
+                if domain in {"explicit", "implicit", "enchant", "rune", "fractured", "desecrated", "crafted"}:
+                    kind = domain
+                raw_hash = str(entry.get("hash") or "")
+                if raw_hash.startswith("stat."):
+                    stat_id = raw_hash[len("stat.") :]
+                elif raw_hash:
+                    stat_id = raw_hash
+            else:
+                desc = _clean_poe2_markup(str(entry))
+                if not desc:
+                    continue
+
+            clean, tmpl, vals, parsed_kind = normalize_mod_line(desc)
+            if not clean:
+                continue
+            final_kind = parsed_kind if parsed_kind != "explicit" else kind
+            extracted_mods.append(
+                ParsedMod(
+                    raw=desc,
+                    text=clean,
+                    template=tmpl,
+                    values=vals,
+                    kind=final_kind,
+                    enabled=(final_kind in {"explicit", "implicit", "fractured", "desecrated"}),
+                    stat_id=stat_id,
+                )
+            )
+            suffix = f" ({final_kind})" if final_kind != "explicit" else ""
+            lines.append(f"{clean}{suffix}")
+            added_line = True
+        if added_line:
             lines.append("--------")
 
-    _add_mod_group("enchantMods", " (enchant)")
-    _add_mod_group("runeMods", " (rune)")
-    _add_mod_group("implicitMods", " (implicit)")
-    _add_mod_group("fracturedMods", " (fractured)")
-    _add_mod_group("desecratedMods", " (desecrated)")
-    _add_mod_group("explicitMods", "")
+    _collect_group("enchantMods", "enchant")
+    _collect_group("runeMods", "rune")
+    _collect_group("implicitMods", "implicit")
+    _collect_group("fracturedMods", "fractured")
+    _collect_group("desecratedMods", "desecrated")
+    _collect_group("explicitMods", "explicit")
     if ml.corrupted:
         lines.append("Corrupted")
 
     raw_text = "\n".join(lines)
-    parsed = parse_item_text(raw_text)
-    if parsed is not None:
-        return parsed
-
-    # Direct fallback construction
-    mods: List[ParsedMod] = []
-    for key, kind in (
-        ("implicitMods", "implicit"),
-        ("fracturedMods", "fractured"),
-        ("desecratedMods", "desecrated"),
-        ("explicitMods", "explicit"),
-    ):
-        for m in raw.get(key) or []:
-            clean, tmpl, vals, _ = normalize_mod_line(str(m))
-            if clean:
-                mods.append(ParsedMod(raw=str(m), text=clean, template=tmpl, values=vals, kind=kind))
-    fp = hashlib.sha1(f"{ml.listing_id}:{raw_text}".encode("utf-8")).hexdigest()[:12]
+    fp = hashlib.sha1(raw_text.encode("utf-8")).hexdigest()[:12]
     return ParsedItem(
         raw_text=raw_text,
         fingerprint=fp,
@@ -177,7 +222,7 @@ def parsed_item_from_my_listing(ml: MyListing) -> Optional[ParsedItem]:
         base_type=base_type,
         item_level=ml.item_level,
         corrupted=ml.corrupted,
-        mods=mods,
+        mods=extracted_mods,
     )
 
 
@@ -425,6 +470,8 @@ def _mod_priority(mod: ParsedMod, custom_keywords: Optional[List[str]] = None) -
             if k and k in lower:
                 score = 200 - idx
                 break
+    if score == 0 and any(kw in lower for kw in LOW_VALUE_MOD_KEYWORDS):
+        score = -20
     if score == 0:
         for idx, kw in enumerate(HIGH_VALUE_MOD_KEYWORDS):
             if kw in lower:
