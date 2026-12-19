@@ -527,6 +527,7 @@ class PoE2CompanionApp:
         self.my_listings: List[MyListing] = []
         self.my_listings_by_id: Dict[str, MyListing] = {}
         self.my_listings_url: str = ""
+        self._refreshing_listings: bool = False
         self.sold_history: List[Dict[str, object]] = list(
             load_listings_snapshot().get("sold_history", [])
         )
@@ -1836,13 +1837,14 @@ class PoE2CompanionApp:
         )
         acct_entry.pack(side="left", padx=(0, 6))
 
-        make_button(
+        self.refresh_listings_btn = make_button(
             top,
             "↻ Refresh My Listings",
             self._refresh_my_listings_async,
             variant="primary",
             size="sm",
-        ).pack(side="left", padx=(0, 6))
+        )
+        self.refresh_listings_btn.pack(side="left", padx=(0, 6))
 
         make_button(
             top,
@@ -2010,22 +2012,39 @@ class PoE2CompanionApp:
         btn._hover_bg = hover  # type: ignore[attr-defined]
         btn.configure(bg=bg, activebackground=hover, fg=fg, highlightbackground=border)
 
+    def _set_listings_progress(self, msg: str, color: str = COLORS["amber"]) -> None:
+        self._set_status(msg)
+        if hasattr(self, "my_listings_summary_lbl"):
+            self.my_listings_summary_lbl.configure(text=msg, fg=color)
+
+    def _finish_listings_refresh(self) -> None:
+        self._refreshing_listings = False
+        if hasattr(self, "refresh_listings_btn"):
+            self.refresh_listings_btn.configure(text="↻ Refresh My Listings", state="normal")
+
     def _refresh_my_listings_async(self) -> None:
+        if self._refreshing_listings:
+            return
+        self._refreshing_listings = True
         acct_input = self.my_account_var.get().strip()
+        if hasattr(self, "refresh_listings_btn"):
+            self.refresh_listings_btn.configure(text="Refreshing...", state="disabled")
+        self._set_listings_progress("Refreshing live listings from poe2trade...", COLORS["amber"])
 
         def _task() -> None:
             try:
                 acct = acct_input
                 if not acct:
                     detected = self.client.detect_account_name(
-                        status_cb=lambda msg: self.root.after(0, self._set_status, msg)
+                        status_cb=lambda msg: self.root.after(0, self._set_listings_progress, msg)
                     )
                     acct = detected or ""
                 if not acct:
                     self.root.after(
                         0,
-                        self._set_status,
+                        self._set_listings_progress,
                         "Enter your PoE Account (Name#1234) or add POESESSID in Settings.",
+                        COLORS["red"],
                     )
                     return
                 if acct != self.config.account_name:
@@ -2034,11 +2053,19 @@ class PoE2CompanionApp:
                 total, listings, url = self.client.fetch_my_listings(
                     acct,
                     max_items=40,
-                    status_cb=lambda msg: self.root.after(0, self._set_status, msg),
+                    status_cb=lambda msg: self.root.after(0, self._set_listings_progress, msg),
                 )
                 self.root.after(0, self._apply_my_listings, acct, total, listings, url)
             except TradeAPIError as exc:
-                self.root.after(0, self._set_status, f"My Listings error: {exc}")
+                self.root.after(
+                    0, self._set_listings_progress, f"Refresh failed: {exc}", COLORS["red"]
+                )
+            except Exception as exc:  # pragma: no cover
+                self.root.after(
+                    0, self._set_listings_progress, f"Refresh error: {exc}", COLORS["red"]
+                )
+            finally:
+                self.root.after(0, self._finish_listings_refresh)
 
         threading.Thread(target=_task, daemon=True).start()
 
@@ -2099,7 +2126,8 @@ class PoE2CompanionApp:
         self.sold_history = full_sold
         self._render_sold_history()
 
-        summary = f"{total} Live  ·  {stale_count} Stale (>{self.config.stale_hours}h)"
+        now_lbl = datetime.now().strftime("%H:%M:%S")
+        summary = f"{total} Live  ·  {stale_count} Stale (>{self.config.stale_hours}h)  ·  Updated {now_lbl}"
         if newly_sold:
             summary += f"  ·  {len(newly_sold)} Sold!"
             if self.config.play_high_value_sound and winsound is not None:
