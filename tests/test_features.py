@@ -249,6 +249,37 @@ Item Level: 81
         self.assertEqual(len(rune_mods), 1)
         self.assertFalse(rune_mods[0].enabled)
 
+    def test_instant_buyout_label_from_psapi_fee_flag(self):
+        instant = MyListing(
+            listing_id="i1",
+            display_name="Rift Keep",
+            name="Rift Keep",
+            base_type="Adorned Coat",
+            rarity="Rare",
+            amount=4.0,
+            currency="divine",
+            stash_name="1",
+            method="psapi",
+            indexed="2026-12-19T20:35:11Z",
+            is_instant_buyout=True,
+            gold_fee=50166,
+        )
+        whisper = MyListing(
+            listing_id="w1",
+            display_name="Viper Hoof",
+            name="Viper Hoof",
+            base_type="Fortress Sabatons",
+            rarity="Rare",
+            amount=7.0,
+            currency="exalted",
+            stash_name="~price 50 exalted",
+            method="psapi",
+            indexed="2026-12-18T20:46:02Z",
+            is_instant_buyout=False,
+        )
+        self.assertEqual(instant.listing_type_label, "Instant Buyout")
+        self.assertEqual(whisper.listing_type_label, "Whisper (Tab)")
+
 
 if __name__ == "__main__":
     unittest.main()

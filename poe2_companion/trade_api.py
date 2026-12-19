@@ -97,14 +97,18 @@ class MyListing:
     amount: float
     currency: str
     stash_name: str
-    method: str  # psapi | merchant | ...
+    method: str  # psapi | ...
     indexed: str
     item_level: Optional[int] = None
     corrupted: bool = False
+    is_instant_buyout: bool = False
+    gold_fee: Optional[int] = None
     raw_item: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def listing_type_label(self) -> str:
+        if self.is_instant_buyout:
+            return "Instant Buyout"
         m = self.method.lower()
         if "merchant" in m or "securable" in m or "instant" in m:
             return "Instant Buyout"
@@ -1157,6 +1161,9 @@ class PoE2TradeClient:
                     amt = float(price.get("amount", 0.0) or 0.0)
                 except (TypeError, ValueError):
                     amt = 0.0
+                fee_raw = listing.get("fee")
+                gold_fee = int(fee_raw) if isinstance(fee_raw, (int, float)) else None
+                is_instant = gold_fee is not None or bool(listing.get("hideout_token"))
                 fetched.append(
                     MyListing(
                         listing_id=str(entry.get("id", "")),
@@ -1171,6 +1178,8 @@ class PoE2TradeClient:
                         indexed=str(listing.get("indexed") or ""),
                         item_level=item_data.get("ilvl"),
                         corrupted=bool(item_data.get("corrupted", False)),
+                        is_instant_buyout=is_instant,
+                        gold_fee=gold_fee,
                         raw_item=item_data,
                     )
                 )
