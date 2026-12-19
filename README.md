@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/github_social_banner.jpg" alt="PoE 2 Price Companion" width="100%" />
+</p>
+
 # PoE 2 Price Companion
 
 A fast, lightweight, **ToS-compliant** native Windows desktop companion and always-on-top HUD for **Path of Exile 2**.
