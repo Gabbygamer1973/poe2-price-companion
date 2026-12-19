@@ -30,8 +30,10 @@ Grinding Gear Games prohibits automated in-game clicking, stash sweeping, or mem
 
 ## Running the App
 
-### Option A: Standalone Windows Executable (No Python Required)
-Run `dist\PoE2PriceCompanion.exe` (or build it yourself with `build_exe.bat`).
+### Option A: Download Standalone Windows `.exe` (Recommended — No Python Required)
+👉 **[Download latest `PoE2PriceCompanion.exe` from GitHub Releases](https://github.com/Gabbygamer1973/poe2-price-companion/releases/latest)**
+
+Double-click `PoE2PriceCompanion.exe` to run. *(If Windows SmartScreen warns on an unsigned open-source `.exe`, click **More info → Run anyway** — releases are built directly from this repository via GitHub Actions and include a `.sha256` checksum.)*
 
 ### Option B: Run From Source (Python 3.10+, Zero Runtime Dependencies)
 Double-click `launch_poe2_companion.bat` or run:
