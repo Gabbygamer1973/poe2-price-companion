@@ -1,0 +1,188 @@
+"""Unit tests for value tiers, price nudging, queue auto-save, sold diff, and category rules."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from poe2_companion.config import AppConfig
+from poe2_companion.parser import parse_item_text
+from poe2_companion.pricing import PriceEstimate, get_value_tier, nudge_estimate
+from poe2_companion.storage import (
+    diff_and_save_listings_snapshot,
+    load_queue_state,
+    save_queue_state,
+)
+from poe2_companion.trade_api import (
+    MyListing,
+    PoE2TradeClient,
+    StatIndex,
+    TradeListing,
+    TradeSearchResult,
+    parsed_item_from_my_listing,
+)
+
+
+class TestNewFeatures(unittest.TestCase):
+    def test_value_tiers(self):
+        cfg = AppConfig(high_value_ex=15.0, big_hit_ex=90.0)
+        cfg.currency_rates["divine"] = 100.0
+        dump = PriceEstimate(1, "exalted", 1.0, 1, 1, 2, 5, 5, "High")
+        mid = PriceEstimate(5, "exalted", 5.0, 4, 5, 6, 5, 5, "High")
+        good = PriceEstimate(20, "exalted", 20.0, 18, 20, 25, 5, 5, "High")
+        bighit = PriceEstimate(1.5, "divine", 150.0, 130, 150, 180, 5, 5, "High")
+        self.assertEqual(get_value_tier(dump, cfg)[0], "DUMP")
+        self.assertEqual(get_value_tier(mid, cfg)[0], "MID")
+        self.assertEqual(get_value_tier(good, cfg)[0], "GOOD")
+        self.assertEqual(get_value_tier(bighit, cfg)[0], "BIG HIT")
+
+    def test_nudge_estimate_amount_percent_and_currency_cycle(self):
+        cfg = AppConfig()
+        cfg.currency_rates["divine"] = 50.0
+        cfg.currency_rates["chaos"] = 2.0
+        base = PriceEstimate(10, "exalted", 10.0, 8, 10, 12, 5, 5, "High")
+
+        up1 = nudge_estimate(base, cfg, delta_amount=1.0)
+        self.assertEqual(up1.suggested_amount, 11.0)
+        self.assertEqual(up1.suggested_currency, "exalted")
+
+        down10 = nudge_estimate(base, cfg, delta_pct=-10.0)
+        self.assertEqual(down10.suggested_amount, 9.0)
+
+        as_chaos = nudge_estimate(base, cfg, cycle_currency=True)
+        self.assertEqual(as_chaos.suggested_currency, "chaos")
+        self.assertEqual(as_chaos.suggested_amount, 5.0)
+
+        as_div = nudge_estimate(as_chaos, cfg, cycle_currency=True)
+        self.assertEqual(as_div.suggested_currency, "divine")
+        self.assertGreaterEqual(as_div.suggested_amount, 0.5)
+
+    def test_queue_save_and_load_roundtrip(self):
+        raw = """Item Class: Belts
+Rarity: Unique
+Ingenuity
+Utility Belt
+--------
+Item Level: 81
+--------
+58% increased bonuses gained from Equipped Rings"""
+        item = parse_item_text(raw)
+        assert item is not None
+        item.mods[0].enabled = False
+        sr = TradeSearchResult(
+            query_id="qid1",
+            trade_url="https://www.pathofexile.com/trade2/search/poe2/Standard/qid1",
+            total_matches=42,
+            listings=[TradeListing("l1", 5.0, "exalted", "Seller1", "2026-12-19T10:00:00Z")],
+        )
+        est = PriceEstimate(5.0, "exalted", 5.0, 4.0, 5.0, 6.0, 5, 5, "High")
+        fake_entry = SimpleNamespace(
+            item=item,
+            status="Priced",
+            error_message="",
+            done=True,
+            added_at="12:00:00",
+            search_result=sr,
+            estimate=est,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "queue_state.json"
+            save_queue_state([fake_entry], path=path)
+            restored = load_queue_state(path=path)
+
+        self.assertEqual(len(restored), 1)
+        self.assertEqual(restored[0]["item"].name, "Ingenuity")
+        self.assertFalse(restored[0]["item"].mods[0].enabled)
+        self.assertTrue(restored[0]["done"])
+        self.assertEqual(restored[0]["estimate"].suggested_amount, 5.0)
+        self.assertEqual(restored[0]["search_result"].total_matches, 42)
+
+    def test_sold_listings_diff_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "snap.json"
+            initial = [
+                {"listing_id": "a", "display_name": "Ring A", "amount": 5, "currency": "exalted", "stash_name": "Tab1"},
+                {"listing_id": "b", "display_name": "Belt B", "amount": 20, "currency": "exalted", "stash_name": "Tab1"},
+            ]
+            sold1, hist1 = diff_and_save_listings_snapshot("Conquerors", "Acct#1234", initial, path=snap)
+            self.assertEqual(sold1, [])
+            self.assertEqual(hist1, [])
+
+            # Belt B disappeared -> detected as sold!
+            after = [initial[0]]
+            sold2, hist2 = diff_and_save_listings_snapshot("Conquerors", "Acct#1234", after, path=snap)
+            self.assertEqual(len(sold2), 1)
+            self.assertEqual(sold2[0]["display_name"], "Belt B")
+            self.assertEqual(len(hist2), 1)
+
+    def test_per_category_instant_rule_and_custom_priority_mods(self):
+        cfg = AppConfig(
+            trade_status="available",
+            unique_currency_instant_only=True,
+            custom_priority_mods=["mana regeneration"],
+            max_mods_in_query=1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            client = PoE2TradeClient(cfg, cache_dir=Path(tmp))
+            idx = StatIndex()
+            idx.load_from_api_payload(
+                {
+                    "result": [
+                        {
+                            "id": "explicit",
+                            "label": "Explicit",
+                            "entries": [
+                                {"id": "explicit.stat_life", "text": "# to maximum Life"},
+                                {"id": "explicit.stat_mreg", "text": "#% increased Mana Regeneration Rate"},
+                            ],
+                        }
+                    ]
+                }
+            )
+            client.stats = idx
+
+            uniq = parse_item_text(
+                "Item Class: Belts\nRarity: Unique\nIngenuity\nUtility Belt\n--------\nItem Level: 80"
+            )
+            rare = parse_item_text(
+                "Item Class: Rings\nRarity: Rare\nTest\nRuby Ring\n--------\nItem Level: 80\n--------\n+70 to maximum Life\n35% increased Mana Regeneration Rate"
+            )
+            assert uniq is not None and rare is not None
+
+            uq, _ = client.build_search_query(uniq)
+            self.assertEqual(uq["query"]["status"]["option"], "securable")
+
+            rq, used = client.build_search_query(rare)
+            self.assertEqual(rq["query"]["status"]["option"], "available")
+            self.assertEqual(used, ["35% increased Mana Regeneration Rate"])
+
+    def test_parsed_item_from_my_listing(self):
+        ml = MyListing(
+            listing_id="x1",
+            display_name="Ghoul Cord (Long Belt)",
+            name="Ghoul Cord",
+            base_type="Long Belt",
+            rarity="Rare",
+            amount=2.0,
+            currency="exalted",
+            stash_name="Charms",
+            method="psapi",
+            indexed="2026-12-19T19:00:00Z",
+            item_level=79,
+            raw_item={
+                "name": "Ghoul Cord",
+                "baseType": "Long Belt",
+                "frameType": 2,
+                "explicitMods": ["+68 to maximum Life", "+32% to Cold Resistance"],
+            },
+        )
+        parsed = parsed_item_from_my_listing(ml)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed.item_class, "Belts")
+        self.assertEqual(parsed.name, "Ghoul Cord")
+        self.assertEqual(len(parsed.mods), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

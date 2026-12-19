@@ -1,0 +1,107 @@
+"""Unit tests for Trade API query building, stat resolution, and rate-limit parsing."""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from poe2_companion.config import AppConfig
+from poe2_companion.parser import parse_item_text
+from poe2_companion.trade_api import PoE2TradeClient, RateLimiter, StatIndex
+
+
+class TestTradeAPI(unittest.TestCase):
+    def test_stat_index_resolves_explicit_and_implicit_mods(self):
+        payload = {
+            "result": [
+                {
+                    "id": "explicit",
+                    "label": "Explicit",
+                    "entries": [
+                        {"id": "explicit.stat_life", "text": "+# to maximum Life"},
+                        {"id": "explicit.stat_ms", "text": "#% increased Movement Speed"},
+                        {"id": "explicit.stat_fire", "text": "+#% to Fire Resistance"},
+                    ],
+                },
+                {
+                    "id": "implicit",
+                    "label": "Implicit",
+                    "entries": [
+                        {"id": "implicit.stat_life", "text": "+# to maximum Life"},
+                    ],
+                },
+            ]
+        }
+        idx = StatIndex()
+        idx.load_from_api_payload(payload)
+
+        raw = """Item Class: Boots
+Rarity: Rare
+Brimstone Stride
+Sekhema Sandals
+--------
+Item Level: 79
+--------
++20 to maximum Life (implicit)
+--------
++70 to maximum Life
+30% increased Movement Speed
++35% to Fire Resistance"""
+        item = parse_item_text(raw)
+        assert item is not None
+
+        self.assertEqual(idx.resolve(item.mods[0]), "implicit.stat_life")
+        self.assertEqual(idx.resolve(item.mods[1]), "explicit.stat_life")
+        self.assertEqual(idx.resolve(item.mods[2]), "explicit.stat_ms")
+        self.assertEqual(idx.resolve(item.mods[3]), "explicit.stat_fire")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(mod_min_ratio=0.80, max_mods_in_query=3)
+            client = PoE2TradeClient(cfg, cache_dir=Path(tmp))
+            client.stats = idx
+            query, used = client.build_search_query(item)
+
+        self.assertEqual(query["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "armour.boots")
+        stat_filters = query["query"]["stats"][0]["filters"]
+        self.assertEqual(len(stat_filters), 3)
+        self.assertEqual(len(used), 3)
+        # Movement speed (30 * 0.8 = 24) should be prioritized
+        ms_filter = next(f for f in stat_filters if f["id"] == "explicit.stat_ms")
+        self.assertEqual(ms_filter["value"]["min"], 24)
+
+    def test_stat_index_prefers_local_stat_on_armour(self):
+        payload = {
+            "result": [
+                {
+                    "id": "explicit",
+                    "label": "Explicit",
+                    "entries": [
+                        {"id": "explicit.stat_4052037485", "text": "# to maximum Energy Shield (Local)"},
+                        {"id": "explicit.stat_3489782002", "text": "# to maximum Energy Shield"},
+                    ],
+                }
+            ]
+        }
+        idx = StatIndex()
+        idx.load_from_api_payload(payload)
+        boots = parse_item_text(
+            "Item Class: Boots\nRarity: Rare\nTest Boots\nSekhema Sandals\n--------\nItem Level: 80\n--------\n+42 to maximum Energy Shield"
+        )
+        ring = parse_item_text(
+            "Item Class: Rings\nRarity: Rare\nTest Ring\nSapphire Ring\n--------\nItem Level: 80\n--------\n+42 to maximum Energy Shield"
+        )
+        assert boots is not None and ring is not None
+        self.assertEqual(idx.resolve(boots.mods[0], item_category=boots.trade_category), "explicit.stat_4052037485")
+        self.assertEqual(idx.resolve(ring.mods[0], item_category=ring.trade_category), "explicit.stat_3489782002")
+
+    def test_rate_limiter_parses_ggg_headers(self):
+        rl = RateLimiter()
+        headers = {
+            "X-Rate-Limit-Ip": "5:10:60,15:60:300",
+            "X-Rate-Limit-Ip-State": "2:10:0,5:60:0",
+        }
+        rl.update_from_headers(headers)
+        self.assertIn("2/5", rl.last_status)
+
+
+if __name__ == "__main__":
+    unittest.main()

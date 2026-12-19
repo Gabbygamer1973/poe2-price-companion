@@ -1,0 +1,2816 @@
+"""Native Windows desktop companion app + compact always-on-top HUD for PoE 2."""
+
+from __future__ import annotations
+
+import csv
+import ctypes
+import queue
+import sys
+import threading
+import tkinter as tk
+import webbrowser
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from typing import Dict, List, Optional, Tuple
+
+from .clipboard_win import (
+    apply_windows_dark_chrome,
+    disable_maximize_button,
+    get_monitor_work_area,
+    get_sequence_number,
+    get_toplevel_hwnd,
+    move_window_upper_right,
+    read_clipboard_text,
+    set_window_topmost,
+    write_clipboard_text,
+)
+from .config import RESOURCE_DIR, AppConfig
+from .parser import ParsedItem, is_poe2_item_text, parse_item_text
+from .pricing import (
+    PriceEstimate,
+    estimate_price,
+    format_compact_ex,
+    get_value_tier,
+    nudge_estimate,
+)
+from .storage import (
+    diff_and_save_listings_snapshot,
+    load_listings_snapshot,
+    load_queue_state,
+    save_queue_state,
+)
+from .trade_api import (
+    MyListing,
+    PoE2TradeClient,
+    TradeAPIError,
+    TradeSearchResult,
+    parsed_item_from_my_listing,
+)
+
+if sys.platform == "win32":
+    import winsound
+else:  # pragma: no cover
+    winsound = None
+
+# Modern PoE 2 obsidian & gold palette
+COLORS = {
+    "bg": "#0b0e14",
+    "panel": "#111622",
+    "panel_alt": "#151b29",
+    "card": "#192030",
+    "card_hover": "#232c42",
+    "border": "#242d40",
+    "border_bright": "#34415c",
+    "text": "#edf1f7",
+    "muted": "#8793ac",
+    "gold": "#e2ba6c",
+    "gold_hover": "#f0cc84",
+    "gold_bright": "#f7dc9c",
+    "accent": "#60a5fa",
+    "green": "#34d399",
+    "green_bg": "#123426",
+    "green_hover": "#194734",
+    "amber": "#fbbf24",
+    "red": "#f87171",
+}
+
+RARITY_COLORS = {
+    "unique": "#e07b39",
+    "rare": "#f7e87a",
+    "magic": "#8ca0ff",
+    "currency": "#dcc9a1",
+    "gem": "#2dd4bf",
+    "divination card": "#7dd3fc",
+    "normal": "#edf1f7",
+}
+
+
+def attach_hover(btn: tk.Button, normal_bg: str, hover_bg: str) -> tk.Button:
+    """Attach subtle hover color transition to a flat tkinter Button."""
+    btn._normal_bg = normal_bg  # type: ignore[attr-defined]
+    btn._hover_bg = hover_bg  # type: ignore[attr-defined]
+    btn.bind("<Enter>", lambda _e: btn.configure(bg=btn._hover_bg))  # type: ignore[attr-defined]
+    btn.bind("<Leave>", lambda _e: btn.configure(bg=btn._normal_bg))  # type: ignore[attr-defined]
+    return btn
+
+
+def make_button(
+    parent: tk.Widget,
+    text: str,
+    command,
+    *,
+    variant: str = "secondary",  # primary | secondary | success | ghost | accent_text
+    size: str = "md",  # sm | md
+    takefocus: int = 0,
+) -> tk.Button:
+    """Create a sleek modern flat button with hairline border and hover state."""
+    palettes = {
+        "primary": (COLORS["gold"], COLORS["gold_hover"], "#0d1016", COLORS["gold"], True),
+        "secondary": (COLORS["card"], COLORS["card_hover"], COLORS["text"], COLORS["border_bright"], False),
+        "accent_text": (COLORS["card"], COLORS["card_hover"], COLORS["gold"], COLORS["border_bright"], False),
+        "success": (COLORS["green_bg"], COLORS["green_hover"], COLORS["green"], "#24664a", True),
+        "ghost": (COLORS["panel"], COLORS["card"], COLORS["text"], COLORS["border"], False),
+    }
+    bg, hover_bg, fg, border, bold = palettes.get(variant, palettes["secondary"])
+    font_size = 8 if size == "sm" else 9
+    padx = 9 if size == "sm" else 12
+    pady = 4 if size == "sm" else 5
+    btn = tk.Button(
+        parent,
+        text=text,
+        command=command,
+        bg=bg,
+        fg=fg,
+        activebackground=hover_bg,
+        activeforeground=fg,
+        font=("Segoe UI Semibold" if bold else "Segoe UI", font_size),
+        relief="flat",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground=border,
+        highlightcolor=border,
+        padx=padx,
+        pady=pady,
+        takefocus=takefocus,
+        cursor="hand2",
+    )
+    return attach_hover(btn, bg, hover_bg)
+
+STATUS_OPTIONS: List[Tuple[str, str]] = [
+    ("Instant + Online", "available"),
+    ("Instant Buyout Only", "securable"),
+    ("Online In-Person", "online"),
+    ("Any Listing", "any"),
+]
+
+STRATEGY_OPTIONS: List[Tuple[str, str]] = [
+    ("Undercut Median", "undercut_median"),
+    ("Market Median", "median"),
+    ("Lowest Reliable", "lowest_reliable"),
+]
+
+SAMPLE_ITEMS: List[str] = [
+    """Item Class: Belts
+Rarity: Unique
+Ingenuity
+Utility Belt
+--------
+Requirements:
+Level: 56
+--------
+Item Level: 81
+--------
+20% of Flask Recovery applied Instantly (implicit)
+--------
+58% increased bonuses gained from Equipped Rings
+--------
+The simplest ideas are often the most profound.""",
+    """Item Class: Boots
+Rarity: Rare
+Brimstone Stride
+Sekhema Sandals
+--------
+Energy Shield: 84 (augmented)
+--------
+Requirements:
+Level: 65
+Int: 109
+--------
+Item Level: 79
+--------
++68 to maximum Life
+30% increased Movement Speed
++34% to Fire Resistance
++28% to Cold Resistance
++42 to maximum Energy Shield""",
+    """Item Class: Stackable Currency
+Rarity: Currency
+Divine Orb
+--------
+Stack Size: 3/20
+--------
+Randomises the numeric values of the random modifiers on an item""",
+]
+
+
+@dataclass
+class QueueEntry:
+    entry_id: int
+    item: ParsedItem
+    status: str = "Queued"  # Queued | Searching | Priced | No Comps | Error
+    search_result: Optional[TradeSearchResult] = None
+    estimate: Optional[PriceEstimate] = None
+    error_message: str = ""
+    done: bool = False
+    added_at: str = field(default_factory=lambda: datetime.now().strftime("%H:%M:%S"))
+
+
+def _age_hours(indexed_iso: str) -> Optional[float]:
+    if not indexed_iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(indexed_iso.replace("Z", "+00:00"))
+        delta = datetime.now(timezone.utc) - dt
+        return max(0.0, delta.total_seconds() / 3600.0)
+    except ValueError:
+        return None
+
+
+def _relative_age(indexed_iso: str) -> str:
+    if not indexed_iso:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(indexed_iso.replace("Z", "+00:00"))
+        delta = datetime.now(timezone.utc) - dt
+        secs = max(0, int(delta.total_seconds()))
+        if secs < 60:
+            return f"{secs}s ago"
+        if secs < 3600:
+            return f"{secs // 60}m ago"
+        if secs < 86400:
+            return f"{secs // 3600}h ago"
+        return f"{secs // 86400}d ago"
+    except ValueError:
+        return indexed_iso[:10]
+
+
+class SettingsDialog(tk.Toplevel):
+    """Compact two-column modal dialog for pricing rules, alerts, rates, and session."""
+
+    def __init__(self, parent: "PoE2CompanionApp", config: AppConfig) -> None:
+        super().__init__(parent.root)
+        self.parent_app = parent
+        self.config = config
+        self.title("PoE 2 Companion — Settings")
+        self.configure(bg=COLORS["bg"])
+        self.resizable(False, False)
+        self.transient(parent.root)
+        self.attributes("-topmost", True)
+        self.update_idletasks()
+        if sys.platform == "win32":
+            apply_windows_dark_chrome(
+                self.winfo_id(), caption_hex=COLORS["bg"], border_hex=COLORS["border_bright"]
+            )
+        self.grab_set()
+
+        outer = tk.Frame(self, bg=COLORS["bg"], padx=18, pady=14)
+        outer.pack(fill="both", expand=True)
+
+        cols = tk.Frame(outer, bg=COLORS["bg"])
+        cols.pack(fill="both", expand=True)
+
+        left_col = tk.Frame(cols, bg=COLORS["bg"])
+        left_col.pack(side="left", fill="both", expand=True, padx=(0, 14))
+        tk.Frame(cols, bg=COLORS["border"], width=1).pack(side="left", fill="y", pady=4)
+        right_col = tk.Frame(cols, bg=COLORS["bg"])
+        right_col.pack(side="left", fill="both", expand=True, padx=(14, 0))
+
+        def make_builder(frame: tk.Frame):
+            state = {"row": 0}
+            frame.columnconfigure(1, weight=1)
+
+            def section(title: str) -> None:
+                r = state["row"]
+                tk.Label(
+                    frame,
+                    text=title,
+                    bg=COLORS["bg"],
+                    fg=COLORS["gold"],
+                    font=("Segoe UI Semibold", 9),
+                ).grid(row=r, column=0, columnspan=2, sticky="w", pady=(10 if r else 0, 4))
+                state["row"] += 1
+
+            def field(label: str, widget: tk.Widget) -> None:
+                r = state["row"]
+                tk.Label(
+                    frame,
+                    text=label,
+                    bg=COLORS["bg"],
+                    fg=COLORS["text"],
+                    font=("Segoe UI", 9),
+                ).grid(row=r, column=0, sticky="w", pady=3, padx=(0, 10))
+                widget.grid(row=r, column=1, sticky="ew", pady=3)
+                state["row"] += 1
+
+            def check(text: str, var: tk.BooleanVar) -> None:
+                r = state["row"]
+                tk.Checkbutton(
+                    frame,
+                    text=text,
+                    variable=var,
+                    bg=COLORS["bg"],
+                    fg=COLORS["text"],
+                    selectcolor=COLORS["card"],
+                    activebackground=COLORS["bg"],
+                    activeforeground=COLORS["gold"],
+                    font=("Segoe UI", 8),
+                    anchor="w",
+                ).grid(row=r, column=0, columnspan=2, sticky="w", pady=2)
+                state["row"] += 1
+
+            return section, field, check
+
+        l_sec, l_fld, l_chk = make_builder(left_col)
+        r_sec, r_fld, r_chk = make_builder(right_col)
+
+        # LEFT COLUMN: Pricing, Per-Category Search Rules & Rates
+        l_sec("PRICING & SEARCH RULES")
+        self.strategy_var = tk.StringVar(
+            value=next(
+                (lbl for lbl, code in STRATEGY_OPTIONS if code == config.pricing_strategy),
+                STRATEGY_OPTIONS[0][0],
+            )
+        )
+        l_fld(
+            "Strategy:",
+            ttk.Combobox(
+                left_col,
+                textvariable=self.strategy_var,
+                values=[lbl for lbl, _ in STRATEGY_OPTIONS],
+                state="readonly",
+                width=22,
+            ),
+        )
+        self.undercut_var = tk.StringVar(value=str(config.undercut_percent))
+        l_fld("Undercut %:", self._entry(left_col, self.undercut_var))
+
+        self.skip_outliers_var = tk.StringVar(value=str(config.skip_outliers))
+        l_fld("Skip lowest outliers:", self._entry(left_col, self.skip_outliers_var))
+
+        self.mod_ratio_var = tk.StringVar(value=str(int(round(config.mod_min_ratio * 100))))
+        l_fld("Rare mod min roll %:", self._entry(left_col, self.mod_ratio_var))
+
+        self.max_mods_var = tk.StringVar(value=str(config.max_mods_in_query))
+        l_fld("Max mods in rare search:", self._entry(left_col, self.max_mods_var))
+
+        self.instant_uniques_var = tk.BooleanVar(value=config.unique_currency_instant_only)
+        l_chk("Instant Buyout Only for Uniques & Currency", self.instant_uniques_var)
+
+        self.priority_mods_var = tk.StringVar(value=", ".join(config.custom_priority_mods))
+        l_fld("Priority mods (comma):", self._entry(left_col, self.priority_mods_var))
+
+        l_sec("CURRENCY RATES (IN EXALTED)")
+        self.auto_rates_var = tk.BooleanVar(value=config.auto_sync_rates)
+        l_chk("Auto-sync live Divine & Chaos rates on startup", self.auto_rates_var)
+
+        self.div_rate_var = tk.StringVar(value=str(config.currency_rates.get("divine", 120.0)))
+        l_fld("1 Divine Orb =", self._entry(left_col, self.div_rate_var))
+
+        self.chaos_rate_var = tk.StringVar(value=str(config.currency_rates.get("chaos", 2.0)))
+        l_fld("1 Chaos Orb =", self._entry(left_col, self.chaos_rate_var))
+
+        self.annul_rate_var = tk.StringVar(value=str(config.currency_rates.get("annul", 15.0)))
+        l_fld("1 Orb of Annulment =", self._entry(left_col, self.annul_rate_var))
+
+        # RIGHT COLUMN: Value Tiers, Clipboard & My Listings Session
+        r_sec("VALUE TIERS & AUDIO CHIME")
+        self.good_ex_var = tk.StringVar(value=str(config.high_value_ex))
+        r_fld("GOOD threshold (ex):", self._entry(right_col, self.good_ex_var))
+
+        self.bighit_ex_var = tk.StringVar(value=str(config.big_hit_ex))
+        r_fld("BIG HIT threshold (ex):", self._entry(right_col, self.bighit_ex_var))
+
+        self.sound_var = tk.BooleanVar(value=config.play_high_value_sound)
+        r_chk("Play soft chime on GOOD / BIG HIT items", self.sound_var)
+
+        r_sec("CLIPBOARD & OVERLAY")
+        self.auto_copy_var = tk.BooleanVar(value=config.auto_copy_price)
+        r_chk("Auto-copy suggested price when lookup finishes", self.auto_copy_var)
+
+        self.copy_fmt_var = tk.StringVar(value=config.copy_format)
+        r_fld(
+            "Auto-copy format:",
+            ttk.Combobox(
+                right_col,
+                textvariable=self.copy_fmt_var,
+                values=["number", "note"],
+                state="readonly",
+                width=22,
+            ),
+        )
+
+        r_sec("MY LISTINGS & TRADE SESSION")
+        self.account_var = tk.StringVar(value=config.account_name)
+        r_fld("PoE Account (Name#1234):", self._entry(right_col, self.account_var))
+
+        self.stale_hours_var = tk.StringVar(value=str(config.stale_hours))
+        r_fld("Stale listing alert (hrs):", self._entry(right_col, self.stale_hours_var))
+
+        self.poesessid_var = tk.StringVar(value=config.poesessid)
+        r_fld("POESESSID Cookie:", self._entry(right_col, self.poesessid_var, show="*"))
+
+        tk.Label(
+            right_col,
+            text="POESESSID enables higher rate limits and auto-detects\nyour account for the My Listings tab.",
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            justify="left",
+        ).grid(row=14, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        # Footer Buttons
+        tk.Frame(outer, bg=COLORS["border"], height=1).pack(fill="x", pady=(12, 10))
+        btn_frame = tk.Frame(outer, bg=COLORS["bg"])
+        btn_frame.pack(fill="x")
+
+        make_button(btn_frame, "Cancel", self.destroy, variant="secondary", size="md").pack(
+            side="right", padx=(8, 0)
+        )
+        make_button(btn_frame, "Save Settings", self._save, variant="primary", size="md").pack(side="right")
+
+    @staticmethod
+    def _entry(parent: tk.Widget, var: tk.StringVar, show: str = "") -> tk.Entry:
+        return tk.Entry(
+            parent,
+            textvariable=var,
+            show=show,
+            bg=COLORS["card"],
+            fg=COLORS["text"],
+            insertbackground=COLORS["text"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=COLORS["border_bright"],
+            highlightcolor=COLORS["gold"],
+            width=24,
+        )
+
+    def _save(self) -> None:
+        try:
+            undercut = max(0.0, min(50.0, float(self.undercut_var.get().strip())))
+            skip = max(0, min(5, int(self.skip_outliers_var.get().strip())))
+            mod_ratio = max(0.30, min(1.0, float(self.mod_ratio_var.get().strip()) / 100.0))
+            max_mods = max(1, min(8, int(self.max_mods_var.get().strip())))
+            div_rate = max(1.0, float(self.div_rate_var.get().strip()))
+            chaos_rate = max(0.05, float(self.chaos_rate_var.get().strip()))
+            annul_rate = max(0.1, float(self.annul_rate_var.get().strip()))
+            good_ex = max(1.0, float(self.good_ex_var.get().strip()))
+            bighit_ex = max(good_ex, float(self.bighit_ex_var.get().strip()))
+            stale_hrs = max(1, min(720, int(self.stale_hours_var.get().strip())))
+        except ValueError:
+            messagebox.showerror("Invalid Number", "Please enter valid numeric values.", parent=self)
+            return
+
+        strat_code = next(
+            (code for lbl, code in STRATEGY_OPTIONS if lbl == self.strategy_var.get()),
+            "undercut_median",
+        )
+        custom_mods = [
+            part.strip() for part in self.priority_mods_var.get().split(",") if part.strip()
+        ]
+        self.config.pricing_strategy = strat_code
+        self.config.undercut_percent = undercut
+        self.config.skip_outliers = skip
+        self.config.mod_min_ratio = mod_ratio
+        self.config.max_mods_in_query = max_mods
+        self.config.unique_currency_instant_only = self.instant_uniques_var.get()
+        self.config.custom_priority_mods = custom_mods
+        self.config.auto_sync_rates = self.auto_rates_var.get()
+        self.config.currency_rates["divine"] = div_rate
+        self.config.currency_rates["chaos"] = chaos_rate
+        self.config.currency_rates["annul"] = annul_rate
+        self.config.high_value_ex = good_ex
+        self.config.big_hit_ex = bighit_ex
+        self.config.play_high_value_sound = self.sound_var.get()
+        self.config.auto_copy_price = self.auto_copy_var.get()
+        self.config.copy_format = self.copy_fmt_var.get()
+        self.config.account_name = self.account_var.get().strip()
+        self.config.stale_hours = stale_hrs
+        self.config.poesessid = self.poesessid_var.get().strip()
+        self.config.save()
+
+        self.parent_app.on_settings_saved()
+        self.destroy()
+
+
+class PoE2CompanionApp:
+    """Main Tkinter application supporting Full Queue View and Compact HUD mode."""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.config = AppConfig.load()
+        self.client = PoE2TradeClient(self.config)
+
+        self.entries: List[QueueEntry] = []
+        self.entries_by_id: Dict[int, QueueEntry] = {}
+        self._next_entry_id = 1
+        self._selected_entry_id: Optional[int] = None
+        self._sample_idx = 0
+
+        # Clipboard tracking (uses Win32 sequence number to avoid locking clipboard every tick)
+        self._last_clipboard_seq: int = get_sequence_number()
+        self._last_clipboard_text: str = ""
+        self._last_self_copied: str = ""
+        self._watching = self.config.watch_clipboard
+
+        # Background worker queue
+        self._work_queue: "queue.Queue[int]" = queue.Queue()
+        self._stop_event = threading.Event()
+        self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
+
+        # Mod checkbox references for currently inspected item
+        self._mod_vars: List[Tuple[int, tk.BooleanVar]] = []
+        self._modal_open: bool = False
+        self._switching_mode: bool = False
+        self._active_tab: str = "queue"  # queue | listings
+
+        # Table sort states: (column_id, descending)
+        self._queue_sort: Tuple[Optional[str], bool] = (None, False)
+        self._listings_sort: Tuple[Optional[str], bool] = (None, False)
+        self._comps_sort: Tuple[Optional[str], bool] = (None, False)
+        self._queue_headings: Dict[str, str] = {}
+        self._listings_headings: Dict[str, str] = {}
+        self._comps_headings: Dict[str, str] = {}
+
+        # My Listings & Sales Tracker state
+        self.my_listings: List[MyListing] = []
+        self.my_listings_by_id: Dict[str, MyListing] = {}
+        self.my_listings_url: str = ""
+        self.sold_history: List[Dict[str, object]] = list(
+            load_listings_snapshot().get("sold_history", [])
+        )
+
+        self._setup_window()
+        self._configure_styles()
+        self._build_full_ui()
+        self._build_compact_ui()
+
+        self._apply_view_mode(self.config.compact_mode, initial=True)
+        self._apply_always_on_top(self.config.always_on_top)
+        self._restore_saved_queue()
+        self._render_sold_history()
+        self._refresh_rates_badge()
+
+        # Seed initial clipboard so we don't immediately parse stale text from before launch
+        self._last_clipboard_seq = get_sequence_number()
+        self._last_clipboard_text = self._read_clipboard_safe() or ""
+
+        self._worker_thread.start()
+        self._load_leagues_async(force=False)
+        self._poll_clipboard()
+        self._keep_on_top_tick()
+
+    def _setup_window(self) -> None:
+        self.root.title("PoE 2 Price Companion")
+        self.root.configure(bg=COLORS["bg"])
+        self.root.minsize(360, 188)
+        icon_path = RESOURCE_DIR / "assets" / "poe2_companion.ico"
+        if icon_path.exists():
+            try:
+                self.root.iconbitmap(default=str(icon_path))
+            except tk.TclError:
+                pass
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.bind("<Configure>", self._on_root_configure)
+        self.root.update_idletasks()
+        if sys.platform == "win32":
+            apply_windows_dark_chrome(
+                self.root.winfo_id(),
+                caption_hex=COLORS["bg"],
+                border_hex=COLORS["border_bright"],
+            )
+            disable_maximize_button(self.root.winfo_id())
+
+    def _configure_styles(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        # Dark dropdown menus for ttk.Combobox
+        self.root.option_add("*TCombobox*Listbox*Background", COLORS["card"])
+        self.root.option_add("*TCombobox*Listbox*Foreground", COLORS["text"])
+        self.root.option_add("*TCombobox*Listbox*selectBackground", "#273552")
+        self.root.option_add("*TCombobox*Listbox*selectForeground", "#ffffff")
+        self.root.option_add("*TCombobox*Listbox*Font", ("Segoe UI", 9))
+
+        style.configure(
+            "Treeview",
+            background=COLORS["panel"],
+            foreground=COLORS["text"],
+            fieldbackground=COLORS["panel"],
+            borderwidth=0,
+            relief="flat",
+            rowheight=30,
+            font=("Segoe UI", 9),
+        )
+        style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        style.configure(
+            "Treeview.Heading",
+            background=COLORS["panel_alt"],
+            foreground=COLORS["muted"],
+            borderwidth=0,
+            relief="flat",
+            padding=(6, 7),
+            font=("Segoe UI Semibold", 8),
+        )
+        style.map(
+            "Treeview.Heading",
+            background=[("active", COLORS["card"])],
+            foreground=[("active", COLORS["gold"])],
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", "#23304a")],
+            foreground=[("selected", "#ffffff")],
+        )
+        style.configure(
+            "TCombobox",
+            fieldbackground=COLORS["card"],
+            background=COLORS["card"],
+            foreground=COLORS["text"],
+            arrowcolor=COLORS["gold"],
+            bordercolor=COLORS["border_bright"],
+            lightcolor=COLORS["border_bright"],
+            darkcolor=COLORS["border_bright"],
+            padding=(6, 4),
+            relief="flat",
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", COLORS["card"]), ("hover", COLORS["card_hover"])],
+            foreground=[("readonly", COLORS["text"])],
+            bordercolor=[("focus", COLORS["gold"])],
+        )
+        style.configure(
+            "Dark.Vertical.TScrollbar",
+            troughcolor=COLORS["panel"],
+            background=COLORS["border_bright"],
+            darkcolor=COLORS["panel"],
+            lightcolor=COLORS["panel"],
+            bordercolor=COLORS["panel"],
+            arrowcolor=COLORS["muted"],
+            gripcount=0,
+            width=10,
+            relief="flat",
+        )
+        style.map(
+            "Dark.Vertical.TScrollbar",
+            background=[("active", COLORS["gold"]), ("pressed", COLORS["gold_bright"])],
+        )
+
+    # ------------------------------------------------------------------
+    # Full Queue View UI
+    # ------------------------------------------------------------------
+    def _build_full_ui(self) -> None:
+        self.full_frame = tk.Frame(self.root, bg=COLORS["bg"])
+
+        # Top Toolbar
+        toolbar = tk.Frame(
+            self.full_frame,
+            bg=COLORS["panel"],
+            padx=14,
+            pady=10,
+            highlightthickness=0,
+        )
+        toolbar.pack(fill="x")
+        tk.Frame(self.full_frame, bg=COLORS["border"], height=1).pack(fill="x")
+
+        self.watch_btn = make_button(
+            toolbar,
+            "● Watching Ctrl+C",
+            self._toggle_watching,
+            variant="success",
+            size="md",
+        )
+        self.watch_btn.pack(side="left", padx=(0, 6))
+        self._refresh_watch_buttons()
+
+        make_button(
+            toolbar,
+            "Paste",
+            self._force_read_clipboard,
+            variant="accent_text",
+            size="md",
+        ).pack(side="left", padx=(0, 14))
+
+        tk.Label(toolbar, text="LEAGUE", bg=COLORS["panel"], fg=COLORS["muted"], font=("Segoe UI Semibold", 8)).pack(
+            side="left", padx=(0, 6)
+        )
+        self.league_var = tk.StringVar(value=self.config.league or "Loading...")
+        self.league_combo = ttk.Combobox(
+            toolbar,
+            textvariable=self.league_var,
+            values=[self.config.league] if self.config.league else [],
+            state="readonly",
+            width=23,
+        )
+        self.league_combo.pack(side="left")
+        self.league_combo.bind("<<ComboboxSelected>>", self._on_league_changed)
+
+        make_button(
+            toolbar,
+            "↻",
+            lambda: self._load_leagues_async(force=True),
+            variant="accent_text",
+            size="sm",
+        ).pack(side="left", padx=(5, 14))
+
+        tk.Label(toolbar, text="LISTINGS", bg=COLORS["panel"], fg=COLORS["muted"], font=("Segoe UI Semibold", 8)).pack(
+            side="left", padx=(0, 6)
+        )
+        self.status_var = tk.StringVar(
+            value=next(
+                (lbl for lbl, code in STATUS_OPTIONS if code == self.config.trade_status),
+                STATUS_OPTIONS[0][0],
+            )
+        )
+        self.status_combo = ttk.Combobox(
+            toolbar,
+            textvariable=self.status_var,
+            values=[lbl for lbl, _ in STATUS_OPTIONS],
+            state="readonly",
+            width=16,
+        )
+        self.status_combo.pack(side="left", padx=(0, 10))
+        self.status_combo.bind("<<ComboboxSelected>>", self._on_trade_status_changed)
+
+        # Right-side toolbar controls
+        make_button(toolbar, "Settings", self._open_settings, variant="secondary", size="md").pack(
+            side="right", padx=(6, 0)
+        )
+
+        make_button(
+            toolbar,
+            "Compact HUD",
+            lambda: self._apply_view_mode(True),
+            variant="primary",
+            size="md",
+        ).pack(side="right", padx=(6, 0))
+
+        self.pin_btn = make_button(toolbar, "Pin Top", self._toggle_always_on_top, variant="secondary", size="md")
+        self.pin_btn.pack(side="right")
+
+        # Sub-bar: Mode Tabs + Live Currency Rates
+        tab_bar = tk.Frame(self.full_frame, bg=COLORS["bg"], padx=14)
+        tab_bar.pack(fill="x", pady=(10, 0))
+
+        self.tab_queue_btn = make_button(
+            tab_bar,
+            "Appraisal Queue",
+            lambda: self._switch_tab("queue"),
+            variant="primary",
+            size="sm",
+        )
+        self.tab_queue_btn.pack(side="left", padx=(0, 6))
+
+        self.tab_listings_btn = make_button(
+            tab_bar,
+            "My Listings",
+            lambda: self._switch_tab("listings"),
+            variant="secondary",
+            size="sm",
+        )
+        self.tab_listings_btn.pack(side="left", padx=(0, 12))
+
+        self.sync_rates_btn = make_button(
+            tab_bar,
+            "↻ Sync Rates",
+            lambda: self._sync_currency_rates_async(manual=True),
+            variant="accent_text",
+            size="sm",
+        )
+        self.sync_rates_btn.pack(side="right")
+
+        self.rates_badge_lbl = tk.Label(
+            tab_bar,
+            text="",
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+        )
+        self.rates_badge_lbl.pack(side="right", padx=(0, 8))
+
+        # Tab Body Container
+        self.tab_body = tk.Frame(self.full_frame, bg=COLORS["bg"])
+        self.tab_body.pack(fill="both", expand=True)
+
+        # TAB 1: Main Split Pane (Appraisal Queue + Inspector)
+        self.queue_tab_frame = tk.Frame(self.tab_body, bg=COLORS["bg"])
+        self.queue_tab_frame.pack(fill="both", expand=True)
+
+        paned = tk.PanedWindow(
+            self.queue_tab_frame,
+            orient="horizontal",
+            bg=COLORS["bg"],
+            sashwidth=8,
+            sashrelief="flat",
+        )
+        paned.pack(fill="both", expand=True, padx=14, pady=(10, 10))
+
+        # LEFT PANE: Appraisal Queue
+        left_pane = tk.Frame(paned, bg=COLORS["bg"])
+        paned.add(left_pane, minsize=540, width=705)
+
+        q_header = tk.Frame(left_pane, bg=COLORS["bg"])
+        q_header.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            q_header,
+            text="STASH APPRAISAL QUEUE",
+            bg=COLORS["bg"],
+            fg=COLORS["gold"],
+            font=("Segoe UI Semibold", 9),
+        ).pack(side="left")
+        tk.Label(
+            q_header,
+            text="Hover items in PoE 2 and press Ctrl+C to scan",
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+        ).pack(side="right")
+
+        self.queue_wrap = tk.Frame(
+            left_pane, bg=COLORS["panel"], highlightthickness=1, highlightbackground=COLORS["border"]
+        )
+        self.queue_wrap.pack(fill="both", expand=True)
+
+        cols = ("idx", "item", "tier", "price", "range", "comps", "status", "done")
+        self.queue_tree = ttk.Treeview(self.queue_wrap, columns=cols, show="headings", selectmode="browse")
+        col_specs = [
+            ("idx", "#", 30, "center", False),
+            ("item", "Item", 195, "w", True),
+            ("tier", "Tier", 64, "center", False),
+            ("price", "Suggested", 92, "e", False),
+            ("range", "Market Range", 104, "e", False),
+            ("comps", "Comps", 48, "center", False),
+            ("status", "Status", 90, "center", False),
+            ("done", "✓", 36, "center", False),
+        ]
+        for cid, heading, width, anchor, stretch in col_specs:
+            self._queue_headings[cid] = heading
+            self.queue_tree.heading(
+                cid, text=heading, command=lambda c=cid: self._sort_queue_by(c)
+            )
+            self.queue_tree.column(cid, width=width, minwidth=28, anchor=anchor, stretch=stretch)
+
+        for rkey, color in RARITY_COLORS.items():
+            self.queue_tree.tag_configure(f"rarity_{rkey}", foreground=color)
+        self.queue_tree.tag_configure("tier_bighit", foreground=COLORS["gold_bright"], background="#241f12")
+        self.queue_tree.tag_configure("tier_good", foreground=COLORS["green"], background="#10241c")
+        self.queue_tree.tag_configure("done_row", foreground=COLORS["muted"])
+        self.queue_tree.tag_configure("error_row", foreground=COLORS["red"])
+
+        q_scroll = ttk.Scrollbar(
+            self.queue_wrap,
+            orient="vertical",
+            command=self.queue_tree.yview,
+            style="Dark.Vertical.TScrollbar",
+        )
+        self.queue_tree.configure(yscrollcommand=q_scroll.set)
+        self.queue_tree.pack(side="left", fill="both", expand=True, padx=(0, 6))
+        q_scroll.pack(side="right", fill="y", padx=(0, 2), pady=2)
+
+        self.queue_tree.bind("<<TreeviewSelect>>", self._on_queue_select)
+        self.queue_tree.bind("<Double-1>", lambda _e: self._copy_selected_price(mode="number"))
+
+        # Queue Action Bar
+        q_actions = tk.Frame(left_pane, bg=COLORS["bg"], pady=8)
+        q_actions.pack(fill="x")
+
+        self._small_btn(q_actions, "Done ✓ & Copy Next", self._mark_done_and_next, primary=True).pack(
+            side="left", padx=(0, 6)
+        )
+        self._small_btn(q_actions, "Re-check", self._recheck_selected).pack(side="left", padx=(0, 6))
+        self._small_btn(q_actions, "Remove", self._remove_selected).pack(side="left", padx=(0, 6))
+        self._small_btn(q_actions, "Clear", self._clear_queue).pack(side="left", padx=(0, 6))
+        self._small_btn(q_actions, "Export CSV", self._export_csv).pack(side="right")
+        self._small_btn(q_actions, "+ Test Item", self._add_sample_item).pack(side="right", padx=(0, 6))
+
+        # RIGHT PANE: Selected Item Inspector
+        right_pane = tk.Frame(paned, bg=COLORS["bg"])
+        paned.add(right_pane, minsize=390)
+
+        # Item Header Card with dynamic left rarity accent stripe
+        insp_shell = tk.Frame(
+            right_pane,
+            bg=COLORS["panel"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+        )
+        insp_shell.pack(fill="x")
+
+        self.insp_accent = tk.Frame(insp_shell, bg=COLORS["gold"], width=4)
+        self.insp_accent.pack(side="left", fill="y")
+
+        self.insp_card = tk.Frame(insp_shell, bg=COLORS["panel"], padx=15, pady=13)
+        self.insp_card.pack(side="left", fill="both", expand=True)
+
+        self.insp_name_lbl = tk.Label(
+            self.insp_card,
+            text="No item selected",
+            bg=COLORS["panel"],
+            fg=COLORS["gold"],
+            font=("Segoe UI Semibold", 13),
+            anchor="w",
+            justify="left",
+            wraplength=390,
+        )
+        self.insp_name_lbl.pack(fill="x")
+
+        self.insp_meta_lbl = tk.Label(
+            self.insp_card,
+            text="Copy any item in Path of Exile 2 with Ctrl+C to appraise it.",
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+        self.insp_meta_lbl.pack(fill="x", pady=(3, 12))
+
+        # Modern Price Callout Card with top gold hairline
+        price_shell = tk.Frame(
+            self.insp_card,
+            bg=COLORS["card"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border_bright"],
+        )
+        price_shell.pack(fill="x")
+        tk.Frame(price_shell, bg=COLORS["gold"], height=2).pack(fill="x")
+
+        price_box = tk.Frame(price_shell, bg=COLORS["card"], padx=13, pady=11)
+        price_box.pack(fill="x")
+
+        top_price_row = tk.Frame(price_box, bg=COLORS["card"])
+        top_price_row.pack(fill="x")
+
+        self.insp_price_lbl = tk.Label(
+            top_price_row,
+            text="—",
+            bg=COLORS["card"],
+            fg=COLORS["gold_bright"],
+            font=("Segoe UI Semibold", 20),
+        )
+        self.insp_price_lbl.pack(side="left")
+
+        self.insp_conf_lbl = tk.Label(
+            top_price_row,
+            text="",
+            bg=COLORS["card"],
+            fg=COLORS["muted"],
+            font=("Segoe UI Semibold", 8),
+            padx=8,
+            pady=3,
+        )
+        self.insp_conf_lbl.pack(side="right", anchor="center")
+
+        self.insp_tier_lbl = tk.Label(
+            top_price_row,
+            text="",
+            bg=COLORS["card"],
+            fg=COLORS["muted"],
+            font=("Segoe UI Semibold", 8),
+            padx=8,
+            pady=3,
+        )
+        self.insp_tier_lbl.pack(side="right", anchor="center", padx=(0, 6))
+
+        self.insp_range_lbl = tk.Label(
+            price_box,
+            text="",
+            bg=COLORS["card"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+        self.insp_range_lbl.pack(fill="x", pady=(4, 8))
+
+        # Quick Price Nudge Row
+        nudge_row = tk.Frame(price_box, bg=COLORS["card"])
+        nudge_row.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            nudge_row,
+            text="NUDGE",
+            bg=COLORS["card"],
+            fg=COLORS["muted"],
+            font=("Segoe UI Semibold", 7),
+        ).pack(side="left", padx=(0, 6))
+        for label, kwargs in (
+            ("-10%", {"delta_pct": -10.0}),
+            ("-1", {"delta_amount": -1.0}),
+            ("+1", {"delta_amount": 1.0}),
+            ("+10%", {"delta_pct": 10.0}),
+            ("⇄ ex/ch/div", {"cycle_currency": True}),
+        ):
+            make_button(
+                nudge_row,
+                label,
+                lambda kw=kwargs: self._nudge_selected_price(**kw),
+                variant="ghost",
+                size="sm",
+            ).pack(side="left", padx=(0, 4))
+
+        # Copy & Open Buttons
+        copy_row = tk.Frame(price_box, bg=COLORS["card"])
+        copy_row.pack(fill="x")
+
+        self.copy_num_btn = make_button(
+            copy_row,
+            "Copy Price",
+            lambda: self._copy_selected_price("number"),
+            variant="primary",
+            size="md",
+        )
+        self.copy_num_btn.pack(side="left", padx=(0, 6))
+
+        self.copy_note_btn = make_button(
+            copy_row,
+            "Copy ~price Note",
+            lambda: self._copy_selected_price("note"),
+            variant="ghost",
+            size="md",
+        )
+        self.copy_note_btn.pack(side="left", padx=(0, 6))
+
+        self.open_trade_btn = make_button(
+            copy_row,
+            "poe2trade ↗",
+            self._open_selected_trade_url,
+            variant="accent_text",
+            size="md",
+        )
+        self.open_trade_btn.pack(side="right")
+
+        # Parsed Mods Filter Section (for Rare/Magic tuning)
+        mods_header = tk.Frame(right_pane, bg=COLORS["bg"])
+        mods_header.pack(fill="x", pady=(12, 5))
+        tk.Label(
+            mods_header,
+            text="PARSED MODIFIERS",
+            bg=COLORS["bg"],
+            fg=COLORS["gold"],
+            font=("Segoe UI Semibold", 8),
+        ).pack(side="left")
+        tk.Label(
+            mods_header,
+            text="Toggle & click Re-check",
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+        ).pack(side="right")
+
+        self.mods_outer = tk.Frame(
+            right_pane,
+            bg=COLORS["panel"],
+            height=138,
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+        )
+        self.mods_outer.pack(fill="x")
+        self.mods_outer.pack_propagate(False)
+
+        self.mods_canvas = tk.Canvas(
+            self.mods_outer,
+            bg=COLORS["panel"],
+            highlightthickness=0,
+            yscrollincrement=14,
+        )
+        mods_scroll = ttk.Scrollbar(
+            self.mods_outer,
+            orient="vertical",
+            command=self.mods_canvas.yview,
+            style="Dark.Vertical.TScrollbar",
+        )
+        self.mods_inner = tk.Frame(self.mods_canvas, bg=COLORS["panel"], padx=10, pady=7)
+        self._mods_window_id = self.mods_canvas.create_window((0, 0), window=self.mods_inner, anchor="nw")
+        self.mods_inner.bind(
+            "<Configure>",
+            lambda _e: self.mods_canvas.configure(scrollregion=self.mods_canvas.bbox("all")),
+        )
+        self.mods_canvas.bind(
+            "<Configure>",
+            lambda e: self.mods_canvas.itemconfigure(self._mods_window_id, width=e.width),
+        )
+        self.mods_canvas.configure(yscrollcommand=mods_scroll.set)
+        self.mods_canvas.pack(side="left", fill="both", expand=True)
+        mods_scroll.pack(side="right", fill="y", padx=(0, 2), pady=2)
+
+        # Comparable Listings Table
+        comps_header = tk.Frame(right_pane, bg=COLORS["bg"])
+        comps_header.pack(fill="x", pady=(12, 5))
+        tk.Label(
+            comps_header,
+            text="LIVE COMPARABLE LISTINGS",
+            bg=COLORS["bg"],
+            fg=COLORS["gold"],
+            font=("Segoe UI Semibold", 8),
+        ).pack(side="left")
+
+        self.comps_wrap = tk.Frame(
+            right_pane, bg=COLORS["panel"], highlightthickness=1, highlightbackground=COLORS["border"]
+        )
+        self.comps_wrap.pack(fill="both", expand=True)
+
+        self.comps_tree = ttk.Treeview(
+            self.comps_wrap,
+            columns=("price", "seller", "age", "ilvl"),
+            show="headings",
+            height=6,
+        )
+        for cid, heading, w, anc in [
+            ("price", "Price", 105, "e"),
+            ("seller", "Seller Account", 150, "w"),
+            ("age", "Listed", 76, "center"),
+            ("ilvl", "iLvl", 48, "center"),
+        ]:
+            self._comps_headings[cid] = heading
+            self.comps_tree.heading(
+                cid, text=heading, command=lambda c=cid: self._sort_comps_by(c)
+            )
+            self.comps_tree.column(cid, width=w, minwidth=40, anchor=anc)
+        self.comps_tree.tag_configure("odd_row", background=COLORS["panel_alt"])
+        self.comps_tree.tag_configure("even_row", background=COLORS["panel"])
+
+        c_scroll = ttk.Scrollbar(
+            self.comps_wrap,
+            orient="vertical",
+            command=self.comps_tree.yview,
+            style="Dark.Vertical.TScrollbar",
+        )
+        self.comps_tree.configure(yscrollcommand=c_scroll.set)
+        self.comps_tree.pack(side="left", fill="both", expand=True)
+        c_scroll.pack(side="right", fill="y", padx=(0, 2), pady=2)
+
+        # TAB 2: My Listings & Sales Tracker
+        self.listings_tab_frame = tk.Frame(self.tab_body, bg=COLORS["bg"], padx=14, pady=10)
+        self._build_my_listings_tab()
+
+        # Hover-based mouse-wheel scrolling (bind directly on Treeviews BEFORE class bindings too)
+        for w in (
+            self.queue_tree,
+            self.comps_tree,
+            self.mods_canvas,
+            self.mods_inner,
+            self.mods_outer,
+            self.my_listings_tree,
+            self.sold_tree,
+        ):
+            w.bind("<MouseWheel>", self._on_mousewheel)
+        self.root.bind_all("<MouseWheel>", self._on_mousewheel)
+
+        # Bottom Status Bar
+        tk.Frame(self.full_frame, bg=COLORS["border"], height=1).pack(fill="x", side="bottom")
+        status_bar = tk.Frame(
+            self.full_frame,
+            bg=COLORS["panel"],
+            padx=14,
+            pady=6,
+        )
+        status_bar.pack(fill="x", side="bottom")
+
+        self.status_lbl = tk.Label(
+            status_bar,
+            text="Ready — hover an item in PoE 2 and press Ctrl+C",
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+        self.status_lbl.pack(side="left", fill="x", expand=True)
+
+        self.totals_lbl = tk.Label(
+            status_bar,
+            text="Queue: 0 items | Priced: 0/0 | Total: 0 ex",
+            bg=COLORS["panel"],
+            fg=COLORS["gold"],
+            font=("Segoe UI Semibold", 8),
+        )
+        self.totals_lbl.pack(side="right")
+
+    # ------------------------------------------------------------------
+    # Compact Always-on-Top HUD UI
+    # ------------------------------------------------------------------
+    def _build_compact_ui(self) -> None:
+        self.compact_frame = tk.Frame(
+            self.root,
+            bg=COLORS["panel"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border_bright"],
+        )
+
+        self.hud_accent = tk.Frame(self.compact_frame, bg=COLORS["gold"], width=4)
+        self.hud_accent.pack(side="left", fill="y")
+
+        hud_body = tk.Frame(self.compact_frame, bg=COLORS["panel"], padx=12, pady=10)
+        hud_body.pack(side="left", fill="both", expand=True)
+
+        top = tk.Frame(hud_body, bg=COLORS["panel"])
+        top.pack(fill="x")
+
+        self.hud_watch_btn = make_button(
+            top,
+            "● Ctrl+C",
+            self._toggle_watching,
+            variant="success",
+            size="sm",
+        )
+        self.hud_watch_btn.pack(side="left")
+
+        self.hud_progress_lbl = tk.Label(
+            top,
+            text="0/0",
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+        )
+        self.hud_progress_lbl.pack(side="left", padx=8)
+
+        self.hud_tier_lbl = tk.Label(
+            top,
+            text="",
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI Semibold", 7),
+            padx=6,
+            pady=1,
+        )
+        self.hud_tier_lbl.pack(side="left")
+
+        make_button(
+            top,
+            "Expand ⤢",
+            lambda: self._apply_view_mode(False),
+            variant="accent_text",
+            size="sm",
+        ).pack(side="right")
+
+        self.hud_item_lbl = tk.Label(
+            hud_body,
+            text="Waiting for Ctrl+C item...",
+            bg=COLORS["panel"],
+            fg=COLORS["text"],
+            font=("Segoe UI Semibold", 10),
+            anchor="w",
+        )
+        self.hud_item_lbl.pack(fill="x", pady=(9, 2))
+
+        mid = tk.Frame(hud_body, bg=COLORS["panel"])
+        mid.pack(fill="x")
+
+        self.hud_price_lbl = tk.Label(
+            mid,
+            text="—",
+            bg=COLORS["panel"],
+            fg=COLORS["gold_bright"],
+            font=("Segoe UI Semibold", 17),
+        )
+        self.hud_price_lbl.pack(side="left")
+
+        self.hud_meta_lbl = tk.Label(
+            mid,
+            text="",
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+        )
+        self.hud_meta_lbl.pack(side="right")
+
+        btns = tk.Frame(hud_body, bg=COLORS["panel"])
+        btns.pack(fill="x", pady=(10, 0))
+
+        self.hud_copy_btn = make_button(
+            btns,
+            "Copy Price",
+            lambda: self._copy_selected_price("number"),
+            variant="primary",
+            size="sm",
+        )
+        self.hud_copy_btn.pack(side="left", padx=(0, 5))
+
+        make_button(
+            btns,
+            "Note",
+            lambda: self._copy_selected_price("note"),
+            variant="secondary",
+            size="sm",
+        ).pack(side="left", padx=(0, 5))
+
+        make_button(
+            btns,
+            "Trade ↗",
+            self._open_selected_trade_url,
+            variant="accent_text",
+            size="sm",
+        ).pack(side="left", padx=(0, 5))
+
+        make_button(
+            btns,
+            "Done & Next ✓",
+            self._mark_done_and_next,
+            variant="success",
+            size="sm",
+        ).pack(side="right")
+
+        self._refresh_watch_buttons()
+
+    @staticmethod
+    def _small_btn(parent: tk.Widget, text: str, cmd, primary: bool = False) -> tk.Button:
+        return make_button(
+            parent,
+            text,
+            cmd,
+            variant="success" if primary else "secondary",
+            size="sm",
+        )
+
+    # ------------------------------------------------------------------
+    # View Modes & Toolbar Handlers
+    # ------------------------------------------------------------------
+    def _enforce_win32_topmost(self, enable: bool) -> None:
+        """Apply Win32 HWND_TOPMOST on the outer frame without stealing game focus."""
+        self.root.attributes("-topmost", enable)
+        if sys.platform != "win32":
+            return
+        try:
+            set_window_topmost(self.root.winfo_id(), enable)
+        except Exception:
+            pass
+
+    def _keep_on_top_tick(self) -> None:
+        """Re-assert topmost Z-order over Windowed Fullscreen games without activating."""
+        should_pin = self.config.compact_mode or self.config.always_on_top
+        if should_pin and not self._modal_open and self.root.state() != "iconic":
+            self._enforce_win32_topmost(True)
+        self.root.after(750, self._keep_on_top_tick)
+
+    def _snap_upper_right_geometry(self, width: int, height: int, margin: int = 16) -> str:
+        area = None
+        if sys.platform == "win32":
+            try:
+                area = get_monitor_work_area(self.root.winfo_id())
+            except Exception:
+                area = None
+        if area:
+            left, top, right, _bottom = area
+        else:
+            left, top = 0, 0
+            right = self.root.winfo_screenwidth()
+        x = max(left, right - width - margin)
+        y = top + margin
+        return f"{width}x{height}+{x}+{y}"
+
+    def _capture_full_window_size(self) -> None:
+        """Record the current expanded window dimensions when in Full View."""
+        if self.config.compact_mode or self._switching_mode:
+            return
+        try:
+            if self.root.state() != "normal":
+                return
+            w = int(self.root.winfo_width())
+            h = int(self.root.winfo_height())
+        except tk.TclError:
+            return
+        if w >= 700 and h >= 420:
+            self.config.full_width = w
+            self.config.full_height = h
+
+    def _on_root_configure(self, event: tk.Event) -> None:
+        if event.widget is not self.root:
+            return
+        if not self.config.compact_mode and not self._switching_mode:
+            w, h = getattr(event, "width", 0), getattr(event, "height", 0)
+            if w >= 700 and h >= 420:
+                self.config.full_width = int(w)
+                self.config.full_height = int(h)
+
+    def _apply_view_mode(self, compact: bool, initial: bool = False) -> None:
+        if not initial and compact and not self.config.compact_mode:
+            self._capture_full_window_size()
+
+        self._switching_mode = True
+        try:
+            self.config.compact_mode = compact
+            if compact:
+                self.full_frame.pack_forget()
+                self.compact_frame.pack(fill="both", expand=True)
+                width, height = 370, 185
+                topmost = True
+                alpha = self.config.compact_opacity
+            else:
+                self.compact_frame.pack_forget()
+                self.full_frame.pack(fill="both", expand=True)
+                width = max(700, int(self.config.full_width))
+                height = max(420, int(self.config.full_height))
+                topmost = self.config.always_on_top
+                alpha = 1.0
+
+            # Apply style attributes BEFORE sizing/moving so Tk doesn't revert coordinates
+            self._enforce_win32_topmost(topmost)
+            try:
+                self.root.attributes("-alpha", alpha)
+            except tk.TclError:
+                pass
+
+            self.root.geometry(self._snap_upper_right_geometry(width, height, margin=12))
+            self.root.update_idletasks()
+            if sys.platform == "win32":
+                disable_maximize_button(self.root.winfo_id())
+                pos = move_window_upper_right(self.root.winfo_id(), margin=12)
+                if pos:
+                    self.root.geometry(f"{width}x{height}+{pos[0]}+{pos[1]}")
+                self._enforce_win32_topmost(topmost)
+        finally:
+            self._switching_mode = False
+
+        if not initial:
+            self.config.save()
+
+    @staticmethod
+    def _point_in_widget(px: int, py: int, widget: tk.Misc) -> bool:
+        try:
+            if not widget.winfo_ismapped():
+                return False
+            x0 = widget.winfo_rootx()
+            y0 = widget.winfo_rooty()
+            return x0 <= px <= x0 + widget.winfo_width() and y0 <= py <= y0 + widget.winfo_height()
+        except tk.TclError:
+            return False
+
+    def _on_mousewheel(self, event: tk.Event) -> Optional[str]:
+        if self.config.compact_mode or not getattr(event, "delta", 0):
+            return None
+        try:
+            px, py = self.root.winfo_pointerxy()
+        except tk.TclError:
+            px, py = getattr(event, "x_root", -1), getattr(event, "y_root", -1)
+
+        steps = -1 * (int(event.delta / 120) or (1 if event.delta > 0 else -1))
+
+        if self._point_in_widget(px, py, self.mods_outer):
+            self.mods_canvas.update_idletasks()
+            bbox = self.mods_canvas.bbox("all")
+            if bbox:
+                self.mods_canvas.configure(scrollregion=bbox)
+                if (bbox[3] - bbox[1]) > self.mods_canvas.winfo_height():
+                    self.mods_canvas.yview_scroll(steps * 3, "units")
+            return "break"
+        if self._point_in_widget(px, py, self.comps_wrap):
+            self.comps_tree.yview_scroll(steps * 3, "units")
+            return "break"
+        if self._point_in_widget(px, py, self.queue_wrap):
+            self.queue_tree.yview_scroll(steps * 3, "units")
+            return "break"
+        if hasattr(self, "my_listings_wrap") and self._point_in_widget(px, py, self.my_listings_wrap):
+            self.my_listings_tree.yview_scroll(steps * 3, "units")
+            return "break"
+        if hasattr(self, "sold_wrap") and self._point_in_widget(px, py, self.sold_wrap):
+            self.sold_tree.yview_scroll(steps * 3, "units")
+            return "break"
+        return None
+
+    def _apply_always_on_top(self, enabled: bool) -> None:
+        self.config.always_on_top = enabled
+        if not self.config.compact_mode:
+            self._enforce_win32_topmost(enabled)
+        if hasattr(self, "pin_btn"):
+            bg = "#1e2d4a" if enabled else COLORS["card"]
+            hover = "#273b61" if enabled else COLORS["card_hover"]
+            self.pin_btn._normal_bg = bg  # type: ignore[attr-defined]
+            self.pin_btn._hover_bg = hover  # type: ignore[attr-defined]
+            self.pin_btn.configure(
+                text="Pinned ✓" if enabled else "Pin Top",
+                bg=bg,
+                activebackground=hover,
+                fg=COLORS["gold"] if enabled else COLORS["text"],
+                highlightbackground=COLORS["gold"] if enabled else COLORS["border_bright"],
+            )
+
+    def _toggle_always_on_top(self) -> None:
+        self._apply_always_on_top(not self.config.always_on_top)
+        self.config.save()
+
+    def _toggle_watching(self) -> None:
+        self._watching = not self._watching
+        self.config.watch_clipboard = self._watching
+        self.config.save()
+        self._refresh_watch_buttons()
+        self._set_status(
+            "Clipboard watcher active — press Ctrl+C on items in PoE 2"
+            if self._watching
+            else "Clipboard watcher paused"
+        )
+
+    def _refresh_watch_buttons(self) -> None:
+        bg = COLORS["green_bg"] if self._watching else COLORS["card"]
+        hover = COLORS["green_hover"] if self._watching else COLORS["card_hover"]
+        fg = COLORS["green"] if self._watching else COLORS["muted"]
+        border = "#24664a" if self._watching else COLORS["border_bright"]
+        if hasattr(self, "watch_btn"):
+            self.watch_btn._normal_bg = bg  # type: ignore[attr-defined]
+            self.watch_btn._hover_bg = hover  # type: ignore[attr-defined]
+            self.watch_btn.configure(
+                text="● Watching Ctrl+C" if self._watching else "○ Paused",
+                bg=bg,
+                activebackground=hover,
+                fg=fg,
+                highlightbackground=border,
+            )
+        if hasattr(self, "hud_watch_btn"):
+            self.hud_watch_btn._normal_bg = bg  # type: ignore[attr-defined]
+            self.hud_watch_btn._hover_bg = hover  # type: ignore[attr-defined]
+            self.hud_watch_btn.configure(
+                text="● Ctrl+C" if self._watching else "○ Paused",
+                bg=bg,
+                activebackground=hover,
+                fg=fg,
+                highlightbackground=border,
+            )
+
+    def _on_league_changed(self, _event=None) -> None:
+        self.config.league = self.league_var.get()
+        self.config.save()
+        self._set_status(f"Switched league to {self.config.league}")
+        entry = self._current_entry()
+        if entry and entry.status in ("No Comps", "Error"):
+            self._recheck_selected()
+
+    def _on_trade_status_changed(self, _event=None) -> None:
+        selected_lbl = self.status_var.get()
+        code = next((c for l, c in STATUS_OPTIONS if l == selected_lbl), "available")
+        self.config.trade_status = code
+        self.config.save()
+        self._set_status(f"Listing filter set to {selected_lbl}")
+        entry = self._current_entry()
+        if entry and entry.status in ("No Comps", "Error"):
+            self._recheck_selected()
+
+    def _open_settings(self) -> None:
+        self._modal_open = True
+        dlg = SettingsDialog(self, self.config)
+        dlg.bind("<Destroy>", lambda _e: setattr(self, "_modal_open", False))
+
+    # ------------------------------------------------------------------
+    # Clipboard Polling & Queue Management
+    # ------------------------------------------------------------------
+    def _read_clipboard_safe(self) -> Optional[str]:
+        if sys.platform == "win32":
+            return read_clipboard_text()
+        try:
+            text = self.root.clipboard_get()
+            return text if isinstance(text, str) else ""
+        except tk.TclError:
+            return ""
+
+    def _get_toplevel_hwnd(self) -> Optional[int]:
+        if sys.platform != "win32":
+            return None
+        try:
+            return get_toplevel_hwnd(self.root.winfo_id())
+        except Exception:
+            return None
+
+    def _write_clipboard(self, text: str) -> None:
+        self._last_self_copied = text
+        self._last_clipboard_text = text
+        if sys.platform == "win32" and write_clipboard_text(text, hwnd=self._get_toplevel_hwnd()):
+            self._last_clipboard_seq = get_sequence_number()
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update_idletasks()
+        self._last_clipboard_seq = get_sequence_number()
+
+    def _force_read_clipboard(self) -> None:
+        text = self._read_clipboard_safe()
+        if text and is_poe2_item_text(text):
+            self._last_clipboard_seq = get_sequence_number()
+            self._last_clipboard_text = text
+            self.ingest_item_text(text)
+        else:
+            self._set_status("Clipboard does not currently contain a PoE 2 item copy.")
+
+    def _poll_clipboard(self) -> None:
+        try:
+            if self._watching:
+                if sys.platform == "win32":
+                    seq = get_sequence_number()
+                    if seq != self._last_clipboard_seq:
+                        text = self._read_clipboard_safe()
+                        if text is not None:
+                            self._last_clipboard_seq = seq
+                            if text and text != self._last_self_copied:
+                                self._last_clipboard_text = text
+                                if is_poe2_item_text(text):
+                                    self.ingest_item_text(text)
+                else:
+                    text = self._read_clipboard_safe()
+                    if text and text != self._last_clipboard_text and text != self._last_self_copied:
+                        self._last_clipboard_text = text
+                        if is_poe2_item_text(text):
+                            self.ingest_item_text(text)
+        except Exception as exc:
+            self._set_status(f"Clipboard read warning: {exc}")
+        finally:
+            self.root.after(150, self._poll_clipboard)
+
+    def ingest_item_text(self, raw_text: str) -> Optional[QueueEntry]:
+        parsed = parse_item_text(raw_text)
+        if parsed is None:
+            return None
+
+        # Deduplicate already-queued identical copy
+        for existing in self.entries:
+            if existing.item.fingerprint == parsed.fingerprint:
+                self._select_entry(existing.entry_id)
+                self._set_status(f"Already in queue: {parsed.display_name} (click Re-check to refresh)")
+                return existing
+
+        entry = QueueEntry(entry_id=self._next_entry_id, item=parsed)
+        self._next_entry_id += 1
+        self.entries.append(entry)
+        self.entries_by_id[entry.entry_id] = entry
+        self._insert_queue_row(entry)
+        self._select_entry(entry.entry_id)
+        self._update_totals()
+        self._save_queue()
+        self._set_status(f"Queued {parsed.display_name} for price check...")
+        self._work_queue.put(entry.entry_id)
+        return entry
+
+    def _save_queue(self) -> None:
+        save_queue_state(self.entries)
+
+    def _restore_saved_queue(self) -> None:
+        saved = load_queue_state()
+        if not saved:
+            return
+        for row in saved:
+            entry = QueueEntry(
+                entry_id=self._next_entry_id,
+                item=row["item"],
+                status=row["status"],
+                search_result=row["search_result"],
+                estimate=row["estimate"],
+                error_message=row["error_message"],
+                done=row["done"],
+                added_at=row["added_at"] or datetime.now().strftime("%H:%M:%S"),
+            )
+            self._next_entry_id += 1
+            self.entries.append(entry)
+            self.entries_by_id[entry.entry_id] = entry
+            self._insert_queue_row(entry)
+            if entry.status == "Queued":
+                self._work_queue.put(entry.entry_id)
+        if self.entries:
+            self._select_entry(self.entries[-1].entry_id)
+            self._update_totals()
+            self._set_status(f"Restored {len(self.entries)} item(s) from your previous session.")
+
+    def _add_sample_item(self) -> None:
+        raw = SAMPLE_ITEMS[self._sample_idx % len(SAMPLE_ITEMS)]
+        self._sample_idx += 1
+        self.ingest_item_text(raw)
+
+    # ------------------------------------------------------------------
+    # Background API Worker
+    # ------------------------------------------------------------------
+    def _load_leagues_async(self, force: bool = False) -> None:
+        def _task() -> None:
+            try:
+                leagues = self.client.fetch_leagues(
+                    force_refresh=force,
+                    status_cb=lambda msg: self.root.after(0, self._set_status, msg),
+                )
+                self.root.after(0, self._apply_loaded_leagues, leagues)
+            except TradeAPIError as exc:
+                self.root.after(
+                    0,
+                    self._set_status,
+                    f"Using cached/default league ({exc})",
+                )
+
+        threading.Thread(target=_task, daemon=True).start()
+
+    def _apply_loaded_leagues(self, leagues: List[str]) -> None:
+        if not leagues:
+            return
+        self.league_combo["values"] = leagues
+        if not self.config.league or self.config.league not in leagues:
+            self.config.league = leagues[0]
+            self.config.save()
+        self.league_var.set(self.config.league)
+        self._set_status(f"Connected to poe2trade — active league: {self.config.league}")
+        if self.config.auto_sync_rates:
+            self._sync_currency_rates_async(manual=False)
+
+    def _refresh_rates_badge(self) -> None:
+        if not hasattr(self, "rates_badge_lbl"):
+            return
+        div_r = self.config.currency_rates.get("divine", 120.0)
+        ch_r = self.config.currency_rates.get("chaos", 2.0)
+        div_s = int(div_r) if float(div_r).is_integer() else round(div_r, 1)
+        ch_s = int(ch_r) if float(ch_r).is_integer() else round(ch_r, 1)
+        suffix = f" · synced {self.config.rates_updated_at[11:]}" if len(self.config.rates_updated_at) >= 16 else ""
+        self.rates_badge_lbl.configure(text=f"1 div = {div_s} ex  ·  1 chaos = {ch_s} ex{suffix}")
+
+    def _sync_currency_rates_async(self, manual: bool = False) -> None:
+        # Skip automatic startup sync if already synced within the last 2 hours
+        if not manual and self.config.rates_updated_at:
+            try:
+                last_dt = datetime.strptime(self.config.rates_updated_at, "%Y-%m-%d %H:%M")
+                if (datetime.now() - last_dt).total_seconds() < 7200:
+                    return
+            except ValueError:
+                pass
+
+        def _task() -> None:
+            try:
+                updated = self.client.fetch_live_currency_rates(
+                    status_cb=lambda msg: self.root.after(0, self._set_status, msg)
+                )
+                self.root.after(0, self._on_rates_synced, updated, manual)
+            except TradeAPIError as exc:
+                if manual:
+                    self.root.after(0, self._set_status, f"Rate sync failed: {exc}")
+
+        threading.Thread(target=_task, daemon=True).start()
+
+    def _on_rates_synced(self, updated: Dict[str, float], manual: bool) -> None:
+        self._refresh_rates_badge()
+        if updated:
+            self.recalculate_all_estimates(quiet=not manual)
+            parts = [f"1 {k} = {v:g} ex" for k, v in updated.items()]
+            self._set_status("Synced live league rates: " + ", ".join(parts))
+        elif manual:
+            self._set_status("Could not read live Divine/Chaos rates right now.")
+
+    def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                entry_id = self._work_queue.get(timeout=0.4)
+            except queue.Empty:
+                continue
+
+            entry = self.entries_by_id.get(entry_id)
+            if entry is None:
+                continue
+
+            entry.status = "Searching"
+            entry.error_message = ""
+            self.root.after(0, self._refresh_entry_ui, entry_id)
+
+            try:
+                result = self.client.search_and_fetch(
+                    entry.item,
+                    status_cb=lambda msg: self.root.after(0, self._set_status, msg),
+                )
+                entry.search_result = result
+                estimate = estimate_price(entry.item, result, self.config)
+                entry.estimate = estimate
+                entry.status = "Priced" if estimate else "No Comps"
+                self.root.after(0, self._on_entry_priced, entry_id)
+            except TradeAPIError as exc:
+                entry.status = "Error"
+                entry.error_message = str(exc)
+                self.root.after(0, self._refresh_entry_ui, entry_id)
+                self.root.after(0, self._set_status, str(exc))
+            except Exception as exc:  # pragma: no cover - defensive UI guard
+                entry.status = "Error"
+                entry.error_message = f"Unexpected error: {exc}"
+                self.root.after(0, self._refresh_entry_ui, entry_id)
+                self.root.after(0, self._set_status, entry.error_message)
+
+    def _play_chime_if_valuable(self, estimate: PriceEstimate) -> None:
+        if not self.config.play_high_value_sound or winsound is None:
+            return
+        tier, _, _ = get_value_tier(estimate, self.config)
+        if tier in ("GOOD", "BIG HIT"):
+            try:
+                winsound.MessageBeep(winsound.MB_ICONASTERISK)
+            except Exception:
+                pass
+
+    def _on_entry_priced(self, entry_id: int) -> None:
+        self._refresh_entry_ui(entry_id)
+        self._save_queue()
+        entry = self.entries_by_id.get(entry_id)
+        if not entry:
+            return
+        if entry.estimate:
+            self._play_chime_if_valuable(entry.estimate)
+            self._set_status(
+                f"Priced {entry.item.display_name}: {entry.estimate.display_price} "
+                f"({self.client.rate_limiter.last_status})"
+            )
+            if self.config.auto_copy_price and self._selected_entry_id == entry_id:
+                text = (
+                    entry.estimate.paste_note
+                    if self.config.copy_format == "note"
+                    else entry.estimate.paste_number
+                )
+                self._write_clipboard(text)
+        else:
+            self._set_status(f"No comparable priced listings found for {entry.item.display_name}")
+
+    # ------------------------------------------------------------------
+    # My Listings & Sales Tracker Tab
+    # ------------------------------------------------------------------
+    def _build_my_listings_tab(self) -> None:
+        top = tk.Frame(self.listings_tab_frame, bg=COLORS["bg"])
+        top.pack(fill="x", pady=(0, 8))
+
+        tk.Label(
+            top,
+            text="ACCOUNT",
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            font=("Segoe UI Semibold", 8),
+        ).pack(side="left", padx=(0, 6))
+
+        self.my_account_var = tk.StringVar(value=self.config.account_name)
+        acct_entry = tk.Entry(
+            top,
+            textvariable=self.my_account_var,
+            bg=COLORS["card"],
+            fg=COLORS["text"],
+            insertbackground=COLORS["text"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=COLORS["border_bright"],
+            highlightcolor=COLORS["gold"],
+            font=("Segoe UI", 9),
+            width=22,
+        )
+        acct_entry.pack(side="left", padx=(0, 6))
+
+        make_button(
+            top,
+            "↻ Refresh My Listings",
+            self._refresh_my_listings_async,
+            variant="primary",
+            size="sm",
+        ).pack(side="left", padx=(0, 6))
+
+        make_button(
+            top,
+            "Open poe2trade ↗",
+            self._open_my_listings_url,
+            variant="accent_text",
+            size="sm",
+        ).pack(side="left", padx=(0, 10))
+
+        self.my_listings_summary_lbl = tk.Label(
+            top,
+            text="Click Refresh to load your live poe2trade listings",
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            font=("Segoe UI Semibold", 8),
+        )
+        self.my_listings_summary_lbl.pack(side="right")
+
+        # Active Listings Table
+        self.my_listings_wrap = tk.Frame(
+            self.listings_tab_frame,
+            bg=COLORS["panel"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+        )
+        self.my_listings_wrap.pack(fill="both", expand=True)
+
+        mcols = ("item", "price", "tab", "method", "age", "health")
+        self.my_listings_tree = ttk.Treeview(
+            self.my_listings_wrap, columns=mcols, show="headings", selectmode="browse"
+        )
+        for cid, heading, width, anchor, stretch in [
+            ("item", "Listed Item", 330, "w", True),
+            ("price", "Listed Price", 110, "e", False),
+            ("tab", "Stash Tab", 120, "center", False),
+            ("method", "Trade Type", 115, "center", False),
+            ("age", "Listed Age", 90, "center", False),
+            ("health", "Status", 95, "center", False),
+        ]:
+            self._listings_headings[cid] = heading
+            self.my_listings_tree.heading(
+                cid, text=heading, command=lambda c=cid: self._sort_my_listings_by(c)
+            )
+            self.my_listings_tree.column(cid, width=width, minwidth=60, anchor=anchor, stretch=stretch)
+
+        for rkey, color in RARITY_COLORS.items():
+            self.my_listings_tree.tag_configure(f"rarity_{rkey}", foreground=color)
+        self.my_listings_tree.tag_configure("stale_row", foreground=COLORS["amber"], background="#251f12")
+
+        m_scroll = ttk.Scrollbar(
+            self.my_listings_wrap,
+            orient="vertical",
+            command=self.my_listings_tree.yview,
+            style="Dark.Vertical.TScrollbar",
+        )
+        self.my_listings_tree.configure(yscrollcommand=m_scroll.set)
+        self.my_listings_tree.pack(side="left", fill="both", expand=True)
+        m_scroll.pack(side="right", fill="y", padx=(0, 2), pady=2)
+
+        # Action Row
+        act = tk.Frame(self.listings_tab_frame, bg=COLORS["bg"], pady=8)
+        act.pack(fill="x")
+
+        make_button(
+            act,
+            "Re-price Selected in Queue",
+            self._reprice_selected_my_listing,
+            variant="success",
+            size="sm",
+        ).pack(side="left", padx=(0, 6))
+
+        make_button(
+            act,
+            "Copy Item Name",
+            self._copy_selected_my_listing_name,
+            variant="secondary",
+            size="sm",
+        ).pack(side="left", padx=(0, 6))
+
+        make_button(
+            act,
+            "Clear Sold Log",
+            self._clear_sold_history,
+            variant="secondary",
+            size="sm",
+        ).pack(side="right")
+
+        # Recently Sold / Removed Panel
+        sold_hdr = tk.Frame(self.listings_tab_frame, bg=COLORS["bg"])
+        sold_hdr.pack(fill="x", pady=(2, 4))
+        tk.Label(
+            sold_hdr,
+            text="RECENTLY SOLD / REMOVED SINCE LAST REFRESH",
+            bg=COLORS["bg"],
+            fg=COLORS["green"],
+            font=("Segoe UI Semibold", 8),
+        ).pack(side="left")
+        self.sold_summary_lbl = tk.Label(
+            sold_hdr,
+            text="",
+            bg=COLORS["bg"],
+            fg=COLORS["gold"],
+            font=("Segoe UI Semibold", 8),
+        )
+        self.sold_summary_lbl.pack(side="right")
+
+        self.sold_wrap = tk.Frame(
+            self.listings_tab_frame,
+            bg=COLORS["panel"],
+            height=135,
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+        )
+        self.sold_wrap.pack(fill="x")
+        self.sold_wrap.pack_propagate(False)
+
+        self.sold_tree = ttk.Treeview(
+            self.sold_wrap,
+            columns=("item", "price", "tab", "detected"),
+            show="headings",
+            height=4,
+        )
+        for cid, heading, width, anchor, stretch in [
+            ("item", "Sold / Removed Item", 360, "w", True),
+            ("price", "Was Listed At", 120, "e", False),
+            ("tab", "Tab", 130, "center", False),
+            ("detected", "Detected", 90, "center", False),
+        ]:
+            self.sold_tree.heading(cid, text=heading)
+            self.sold_tree.column(cid, width=width, minwidth=60, anchor=anchor, stretch=stretch)
+        self.sold_tree.tag_configure("sold_row", foreground=COLORS["green"])
+
+        s_scroll = ttk.Scrollbar(
+            self.sold_wrap,
+            orient="vertical",
+            command=self.sold_tree.yview,
+            style="Dark.Vertical.TScrollbar",
+        )
+        self.sold_tree.configure(yscrollcommand=s_scroll.set)
+        self.sold_tree.pack(side="left", fill="both", expand=True)
+        s_scroll.pack(side="right", fill="y", padx=(0, 2), pady=2)
+
+    def _switch_tab(self, tab_name: str) -> None:
+        self._active_tab = tab_name
+        if tab_name == "listings":
+            self.queue_tab_frame.pack_forget()
+            self.listings_tab_frame.pack(fill="both", expand=True)
+            self._style_tab_btn(self.tab_queue_btn, active=False)
+            self._style_tab_btn(self.tab_listings_btn, active=True)
+            if not self.my_listings and (self.config.account_name or self.config.poesessid):
+                self._refresh_my_listings_async()
+        else:
+            self.listings_tab_frame.pack_forget()
+            self.queue_tab_frame.pack(fill="both", expand=True)
+            self._style_tab_btn(self.tab_queue_btn, active=True)
+            self._style_tab_btn(self.tab_listings_btn, active=False)
+
+    @staticmethod
+    def _style_tab_btn(btn: tk.Button, active: bool) -> None:
+        bg = COLORS["gold"] if active else COLORS["card"]
+        hover = COLORS["gold_hover"] if active else COLORS["card_hover"]
+        fg = "#0d1016" if active else COLORS["text"]
+        border = COLORS["gold"] if active else COLORS["border_bright"]
+        btn._normal_bg = bg  # type: ignore[attr-defined]
+        btn._hover_bg = hover  # type: ignore[attr-defined]
+        btn.configure(bg=bg, activebackground=hover, fg=fg, highlightbackground=border)
+
+    def _refresh_my_listings_async(self) -> None:
+        acct_input = self.my_account_var.get().strip()
+
+        def _task() -> None:
+            try:
+                acct = acct_input
+                if not acct:
+                    detected = self.client.detect_account_name(
+                        status_cb=lambda msg: self.root.after(0, self._set_status, msg)
+                    )
+                    acct = detected or ""
+                if not acct:
+                    self.root.after(
+                        0,
+                        self._set_status,
+                        "Enter your PoE Account (Name#1234) or add POESESSID in Settings.",
+                    )
+                    return
+                if acct != self.config.account_name:
+                    self.config.account_name = acct
+                    self.config.save()
+                total, listings, url = self.client.fetch_my_listings(
+                    acct,
+                    max_items=40,
+                    status_cb=lambda msg: self.root.after(0, self._set_status, msg),
+                )
+                self.root.after(0, self._apply_my_listings, acct, total, listings, url)
+            except TradeAPIError as exc:
+                self.root.after(0, self._set_status, f"My Listings error: {exc}")
+
+        threading.Thread(target=_task, daemon=True).start()
+
+    def _apply_my_listings(
+        self, acct: str, total: int, listings: List[MyListing], url: str
+    ) -> None:
+        self.my_account_var.set(acct)
+        self.my_listings = listings
+        self.my_listings_by_id = {m.listing_id: m for m in listings}
+        self.my_listings_url = url
+        self.tab_listings_btn.configure(text=f"My Listings ({total})")
+
+        for iid in self.my_listings_tree.get_children():
+            self.my_listings_tree.delete(iid)
+
+        stale_count = 0
+        for ml in listings:
+            hrs = _age_hours(ml.indexed)
+            is_stale = hrs is not None and hrs >= float(self.config.stale_hours)
+            if is_stale:
+                stale_count += 1
+            health = f"Stale (>{self.config.stale_hours}h) ⚠" if is_stale else "Fresh"
+            tag = "stale_row" if is_stale else f"rarity_{ml.rarity.lower()}"
+            if tag not in ("stale_row",) and ml.rarity.lower() not in RARITY_COLORS:
+                tag = "rarity_normal"
+            self.my_listings_tree.insert(
+                "",
+                "end",
+                iid=ml.listing_id,
+                values=(
+                    ml.display_name,
+                    ml.price_label,
+                    ml.stash_name,
+                    ml.listing_type_label,
+                    _relative_age(ml.indexed),
+                    health,
+                ),
+                tags=(tag,),
+            )
+
+        if self._listings_sort[0]:
+            self._sort_my_listings_by(self._listings_sort[0], toggle=False)
+
+        # Diff against previous snapshot to detect sold/removed items
+        snap_rows = [
+            {
+                "listing_id": ml.listing_id,
+                "display_name": ml.display_name,
+                "amount": ml.amount,
+                "currency": ml.currency,
+                "stash_name": ml.stash_name,
+            }
+            for ml in listings
+        ]
+        newly_sold, full_sold = diff_and_save_listings_snapshot(
+            self.config.league, acct, snap_rows
+        )
+        self.sold_history = full_sold
+        self._render_sold_history()
+
+        summary = f"{total} Live  ·  {stale_count} Stale (>{self.config.stale_hours}h)"
+        if newly_sold:
+            summary += f"  ·  {len(newly_sold)} Sold!"
+            if self.config.play_high_value_sound and winsound is not None:
+                try:
+                    winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                except Exception:
+                    pass
+        self.my_listings_summary_lbl.configure(
+            text=summary,
+            fg=COLORS["green"] if newly_sold else COLORS["gold"],
+        )
+        self._set_status(
+            f"Loaded {len(listings)} of {total} live listings for {acct}"
+            + (f" — {len(newly_sold)} sold since last check!" if newly_sold else "")
+        )
+
+    def _render_sold_history(self) -> None:
+        if not hasattr(self, "sold_tree"):
+            return
+        for iid in self.sold_tree.get_children():
+            self.sold_tree.delete(iid)
+        total_ex = 0.0
+        for row in self.sold_history:
+            amt = float(row.get("amount", 0.0) or 0.0)
+            cur = str(row.get("currency", ""))
+            rate = float(self.config.currency_rates.get(cur.lower(), 0.0))
+            total_ex += amt * rate
+            amt_s = int(amt) if amt.is_integer() else round(amt, 2)
+            pstr = f"{amt_s} {cur}" if amt > 0 and cur else "—"
+            self.sold_tree.insert(
+                "",
+                "end",
+                values=(
+                    str(row.get("display_name", "")),
+                    pstr,
+                    str(row.get("stash_name", "—")),
+                    str(row.get("detected_at", "")),
+                ),
+                tags=("sold_row",),
+            )
+        div_r = float(self.config.currency_rates.get("divine", 120.0))
+        if self.sold_history:
+            self.sold_summary_lbl.configure(
+                text=f"{len(self.sold_history)} sold  ·  Est. ~{format_compact_ex(total_ex, div_r)}"
+            )
+        else:
+            self.sold_summary_lbl.configure(text="No sold items detected yet (refresh again later)")
+
+    def _clear_sold_history(self) -> None:
+        self.sold_history = []
+        snap_rows = [
+            {
+                "listing_id": ml.listing_id,
+                "display_name": ml.display_name,
+                "amount": ml.amount,
+                "currency": ml.currency,
+                "stash_name": ml.stash_name,
+            }
+            for ml in self.my_listings
+        ]
+        from .config import LISTINGS_SNAPSHOT_PATH
+
+        try:
+            LISTINGS_SNAPSHOT_PATH.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if snap_rows and self.config.account_name:
+            diff_and_save_listings_snapshot(self.config.league, self.config.account_name, snap_rows)
+        self._render_sold_history()
+        self._set_status("Cleared sold items history.")
+
+    def _open_my_listings_url(self) -> None:
+        if not self.my_listings_url:
+            self._set_status("Click Refresh My Listings first to generate your poe2trade link.")
+            return
+        webbrowser.open(self.my_listings_url)
+
+    def _copy_selected_my_listing_name(self) -> None:
+        sel = self.my_listings_tree.selection()
+        if not sel:
+            return
+        ml = self.my_listings_by_id.get(sel[0])
+        if ml:
+            self._write_clipboard(ml.name)
+            self._set_status(f"Copied '{ml.name}' to clipboard (paste into PoE 2 stash search!)")
+
+    def _reprice_selected_my_listing(self) -> None:
+        sel = self.my_listings_tree.selection()
+        if not sel:
+            self._set_status("Select one of your listings first.")
+            return
+        ml = self.my_listings_by_id.get(sel[0])
+        if not ml:
+            return
+        parsed = parsed_item_from_my_listing(ml)
+        if not parsed:
+            self._set_status("Could not parse this listing for re-pricing.")
+            return
+        self._switch_tab("queue")
+        self.ingest_item_text(parsed.raw_text)
+
+    # ------------------------------------------------------------------
+    # Queue & Inspector Rendering
+    # ------------------------------------------------------------------
+    def _row_values(self, entry: QueueEntry) -> Tuple[str, ...]:
+        price_str = entry.estimate.display_price if entry.estimate else "—"
+        range_str = entry.estimate.market_range_text if entry.estimate else "—"
+        comps_str = str(entry.search_result.total_matches) if entry.search_result else "—"
+        tier_str = get_value_tier(entry.estimate, self.config)[0] if entry.estimate else "—"
+        done_str = "✓" if entry.done else ""
+        return (
+            str(entry.entry_id),
+            entry.item.display_name,
+            tier_str,
+            price_str,
+            range_str,
+            comps_str,
+            entry.status,
+            done_str,
+        )
+
+    def _row_tags(self, entry: QueueEntry) -> Tuple[str, ...]:
+        if entry.done:
+            return ("done_row",)
+        if entry.status == "Error":
+            return ("error_row",)
+        if entry.estimate:
+            tier, _, _ = get_value_tier(entry.estimate, self.config)
+            if tier == "BIG HIT":
+                return ("tier_bighit",)
+            if tier == "GOOD":
+                return ("tier_good",)
+        rkey = entry.item.rarity.lower()
+        return (f"rarity_{rkey}" if rkey in RARITY_COLORS else "rarity_normal",)
+
+    def _insert_queue_row(self, entry: QueueEntry) -> None:
+        self.queue_tree.insert(
+            "",
+            "end",
+            iid=str(entry.entry_id),
+            values=self._row_values(entry),
+            tags=self._row_tags(entry),
+        )
+        self.queue_tree.see(str(entry.entry_id))
+
+    @staticmethod
+    def _update_sort_headers(
+        tree: ttk.Treeview,
+        base_headings: Dict[str, str],
+        active_col: Optional[str],
+        descending: bool,
+    ) -> None:
+        arrow = " ▼" if descending else " ▲"
+        for cid, label in base_headings.items():
+            tree.heading(cid, text=f"{label}{arrow}" if cid == active_col else label)
+
+    def _sort_queue_by(self, col: str, *, toggle: bool = True) -> None:
+        prev_col, prev_desc = self._queue_sort
+        if toggle:
+            if prev_col == col:
+                desc = not prev_desc
+            else:
+                # Numeric/value columns default to highest-first; text/# default to ascending
+                desc = col in ("tier", "price", "range", "comps")
+        else:
+            desc = prev_desc
+        self._queue_sort = (col, desc)
+
+        tier_rank = {"BIG HIT": 4, "GOOD": 3, "MID": 2, "DUMP": 1}
+
+        def _key(entry: QueueEntry):
+            if col == "idx":
+                return entry.entry_id
+            if col == "item":
+                return entry.item.display_name.lower()
+            if col == "tier":
+                if not entry.estimate:
+                    return -1
+                return tier_rank.get(get_value_tier(entry.estimate, self.config)[0], 0)
+            if col == "price":
+                if not entry.estimate:
+                    return -1.0
+                return entry.estimate.suggested_exalted * max(1, entry.estimate.stack_size)
+            if col == "range":
+                return entry.estimate.median_exalted if entry.estimate else -1.0
+            if col == "comps":
+                return entry.search_result.total_matches if entry.search_result else -1
+            if col == "status":
+                return entry.status.lower()
+            if col == "done":
+                return 1 if entry.done else 0
+            return entry.entry_id
+
+        self.entries.sort(key=_key, reverse=desc)
+        for pos, entry in enumerate(self.entries):
+            iid = str(entry.entry_id)
+            if self.queue_tree.exists(iid):
+                self.queue_tree.move(iid, "", pos)
+        self._update_sort_headers(self.queue_tree, self._queue_headings, col, desc)
+
+    def _sort_my_listings_by(self, col: str, *, toggle: bool = True) -> None:
+        prev_col, prev_desc = self._listings_sort
+        if toggle:
+            if prev_col == col:
+                desc = not prev_desc
+            else:
+                desc = col in ("price", "age", "health")
+        else:
+            desc = prev_desc
+        self._listings_sort = (col, desc)
+        rates = self.config.currency_rates
+
+        def _key(ml: MyListing):
+            if col == "item":
+                return ml.display_name.lower()
+            if col == "price":
+                return ml.amount * float(rates.get(ml.currency.lower(), 1.0)) if ml.amount > 0 else -1.0
+            if col == "tab":
+                return ml.stash_name.lower()
+            if col == "method":
+                return ml.listing_type_label.lower()
+            if col == "age":
+                hrs = _age_hours(ml.indexed)
+                return hrs if hrs is not None else -1.0
+            if col == "health":
+                hrs = _age_hours(ml.indexed)
+                return 1 if (hrs is not None and hrs >= float(self.config.stale_hours)) else 0
+            return ml.display_name.lower()
+
+        self.my_listings.sort(key=_key, reverse=desc)
+        for pos, ml in enumerate(self.my_listings):
+            if self.my_listings_tree.exists(ml.listing_id):
+                self.my_listings_tree.move(ml.listing_id, "", pos)
+        self._update_sort_headers(self.my_listings_tree, self._listings_headings, col, desc)
+
+    def _sort_comps_by(self, col: str, *, toggle: bool = True) -> None:
+        entry = self._current_entry()
+        if not entry or not entry.search_result:
+            return
+        prev_col, prev_desc = self._comps_sort
+        if toggle:
+            if prev_col == col:
+                desc = not prev_desc
+            else:
+                desc = col in ("ilvl",)
+        else:
+            desc = prev_desc
+        self._comps_sort = (col, desc)
+        rates = self.config.currency_rates
+
+        def _key(listing):
+            if col == "price":
+                return listing.amount * float(rates.get(listing.currency.lower(), 1.0))
+            if col == "seller":
+                return listing.account_name.lower()
+            if col == "age":
+                hrs = _age_hours(listing.indexed)
+                return hrs if hrs is not None else 1e9
+            if col == "ilvl":
+                return listing.item_level or 0
+            return 0
+
+        ordered = sorted(entry.search_result.listings, key=_key, reverse=desc)
+        for iid in self.comps_tree.get_children():
+            self.comps_tree.delete(iid)
+        for r_idx, listing in enumerate(ordered):
+            amt = int(listing.amount) if listing.amount.is_integer() else round(listing.amount, 2)
+            self.comps_tree.insert(
+                "",
+                "end",
+                values=(
+                    f"{amt} {listing.currency}",
+                    listing.account_name,
+                    _relative_age(listing.indexed),
+                    listing.item_level or "—",
+                ),
+                tags=("odd_row" if r_idx % 2 else "even_row",),
+            )
+        self._update_sort_headers(self.comps_tree, self._comps_headings, col, desc)
+
+    def _refresh_entry_ui(self, entry_id: int) -> None:
+        entry = self.entries_by_id.get(entry_id)
+        if not entry:
+            return
+        iid = str(entry_id)
+        if self.queue_tree.exists(iid):
+            self.queue_tree.item(iid, values=self._row_values(entry), tags=self._row_tags(entry))
+        if self._selected_entry_id == entry_id:
+            self._render_inspector(entry)
+            self._render_hud(entry)
+        self._update_totals()
+
+    def _select_entry(self, entry_id: int) -> None:
+        self._selected_entry_id = entry_id
+        iid = str(entry_id)
+        if self.queue_tree.exists(iid):
+            self.queue_tree.selection_set(iid)
+            self.queue_tree.focus(iid)
+            self.queue_tree.see(iid)
+        entry = self.entries_by_id.get(entry_id)
+        if entry:
+            self._render_inspector(entry)
+            self._render_hud(entry)
+
+    def _on_queue_select(self, _event=None) -> None:
+        sel = self.queue_tree.selection()
+        if not sel:
+            return
+        try:
+            eid = int(sel[0])
+        except ValueError:
+            return
+        self._selected_entry_id = eid
+        entry = self.entries_by_id.get(eid)
+        if entry:
+            self._render_inspector(entry)
+            self._render_hud(entry)
+
+    def _render_inspector(self, entry: QueueEntry) -> None:
+        item = entry.item
+        rcolor = RARITY_COLORS.get(item.rarity.lower(), COLORS["text"])
+        self.insp_accent.configure(bg=rcolor)
+        self.insp_name_lbl.configure(text=item.display_name, fg=rcolor)
+
+        meta_parts = [item.item_class, item.rarity]
+        if item.item_level:
+            meta_parts.append(f"iLvl {item.item_level}")
+        if item.stack_size > 1:
+            meta_parts.append(f"Stack ×{item.stack_size}")
+        if item.waystone_tier:
+            meta_parts.append(f"Tier {item.waystone_tier}")
+        if item.corrupted:
+            meta_parts.append("Corrupted")
+        self.insp_meta_lbl.configure(text=" • ".join(meta_parts))
+
+        if entry.status == "Searching":
+            self.insp_price_lbl.configure(text="Searching...", fg=COLORS["amber"])
+            self.insp_conf_lbl.configure(text="", bg=COLORS["card"])
+            self.insp_tier_lbl.configure(text="", bg=COLORS["card"])
+            self.insp_range_lbl.configure(text="Querying official poe2trade API...")
+            self.copy_num_btn.configure(text="Copy Price")
+        elif entry.status == "Error":
+            self.insp_price_lbl.configure(text="Lookup Error", fg=COLORS["red"])
+            self.insp_conf_lbl.configure(text="Error", fg=COLORS["red"], bg="#3b1d20")
+            self.insp_tier_lbl.configure(text="", bg=COLORS["card"])
+            self.insp_range_lbl.configure(text=entry.error_message[:140])
+            self.copy_num_btn.configure(text="Copy Price")
+        elif entry.estimate:
+            est = entry.estimate
+            self.insp_price_lbl.configure(text=est.display_price, fg=COLORS["gold_bright"])
+            conf_colors = {
+                "High": (COLORS["green"], "#1b3a28"),
+                "Medium": (COLORS["amber"], "#3d3118"),
+                "Low": (COLORS["red"], "#3b1d20"),
+            }
+            cfg, cbg = conf_colors.get(est.confidence, (COLORS["muted"], COLORS["card"]))
+            self.insp_conf_lbl.configure(text=f"{est.confidence} conf.", fg=cfg, bg=cbg)
+            t_lbl, t_fg, t_bg = get_value_tier(est, self.config)
+            self.insp_tier_lbl.configure(text=t_lbl, fg=t_fg, bg=t_bg)
+            range_extra = f"Range: {est.market_range_text} • {est.unique_sellers} unique sellers"
+            if est.note:
+                range_extra += f" • {est.note}"
+            self.insp_range_lbl.configure(text=range_extra)
+            self.copy_num_btn.configure(text=f"Copy Price ({est.paste_number})")
+        else:
+            self.insp_price_lbl.configure(text="No Comps", fg=COLORS["muted"])
+            self.insp_conf_lbl.configure(text="0 matches", fg=COLORS["muted"], bg=COLORS["card"])
+            self.insp_tier_lbl.configure(text="", bg=COLORS["card"])
+            note = entry.search_result.note if entry.search_result else "Uncheck niche mods and click Re-check."
+            self.insp_range_lbl.configure(text=note)
+            self.copy_num_btn.configure(text="Copy Price")
+
+        # Rebuild mod checkboxes
+        for child in self.mods_inner.winfo_children():
+            child.destroy()
+        self._mod_vars.clear()
+        self.mods_canvas.yview_moveto(0)
+
+        if not item.mods:
+            tk.Label(
+                self.mods_inner,
+                text="Exact item search (no individual stat filters needed).",
+                bg=COLORS["panel"],
+                fg=COLORS["muted"],
+                font=("Segoe UI", 8),
+            ).pack(anchor="w")
+        else:
+            for idx, mod in enumerate(item.mods):
+                var = tk.BooleanVar(value=mod.enabled)
+                self._mod_vars.append((idx, var))
+                tag_suffix = f" [{mod.kind}]" if mod.kind != "explicit" else ""
+                cb = tk.Checkbutton(
+                    self.mods_inner,
+                    text=f"{mod.text}{tag_suffix}",
+                    variable=var,
+                    command=lambda m=mod, v=var: setattr(m, "enabled", v.get()),
+                    bg=COLORS["panel"],
+                    fg=COLORS["text"],
+                    selectcolor=COLORS["card"],
+                    activebackground=COLORS["panel"],
+                    activeforeground=COLORS["gold"],
+                    font=("Segoe UI", 8),
+                    anchor="w",
+                )
+                cb.pack(fill="x", anchor="w")
+                cb.bind("<MouseWheel>", self._on_mousewheel)
+
+        self.mods_inner.update_idletasks()
+        bbox = self.mods_canvas.bbox("all")
+        if bbox:
+            self.mods_canvas.configure(scrollregion=bbox)
+
+        # Rebuild comparable listings table
+        for iid in self.comps_tree.get_children():
+            self.comps_tree.delete(iid)
+        if entry.search_result:
+            for r_idx, listing in enumerate(entry.search_result.listings):
+                amt = int(listing.amount) if listing.amount.is_integer() else round(listing.amount, 2)
+                self.comps_tree.insert(
+                    "",
+                    "end",
+                    values=(
+                        f"{amt} {listing.currency}",
+                        listing.account_name,
+                        _relative_age(listing.indexed),
+                        listing.item_level or "—",
+                    ),
+                    tags=("odd_row" if r_idx % 2 else "even_row",),
+                )
+
+    def _render_hud(self, entry: QueueEntry) -> None:
+        rcolor = RARITY_COLORS.get(entry.item.rarity.lower(), COLORS["text"])
+        self.hud_accent.configure(bg=rcolor)
+        self.hud_item_lbl.configure(text=entry.item.display_name, fg=rcolor)
+        if entry.status == "Searching":
+            self.hud_price_lbl.configure(text="Searching...", fg=COLORS["amber"])
+            self.hud_meta_lbl.configure(text="")
+            self.hud_tier_lbl.configure(text="", bg=COLORS["panel"])
+            self.hud_copy_btn.configure(text="Copy")
+        elif entry.status == "Error":
+            self.hud_price_lbl.configure(text="API Error", fg=COLORS["red"])
+            self.hud_meta_lbl.configure(text="Expand for details")
+            self.hud_tier_lbl.configure(text="", bg=COLORS["panel"])
+            self.hud_copy_btn.configure(text="Copy")
+        elif entry.estimate:
+            est = entry.estimate
+            self.hud_price_lbl.configure(text=est.display_price, fg=COLORS["gold_bright"])
+            self.hud_meta_lbl.configure(text=f"{est.market_range_text} ({est.confidence})")
+            t_lbl, t_fg, t_bg = get_value_tier(est, self.config)
+            self.hud_tier_lbl.configure(text=t_lbl, fg=t_fg, bg=t_bg)
+            self.hud_copy_btn.configure(text=f"Copy {est.paste_number}")
+        else:
+            self.hud_price_lbl.configure(text="No Comps", fg=COLORS["muted"])
+            self.hud_meta_lbl.configure(text="Try relaxing mods")
+            self.hud_tier_lbl.configure(text="", bg=COLORS["panel"])
+            self.hud_copy_btn.configure(text="Copy")
+
+    def _update_totals(self) -> None:
+        total_items = len(self.entries)
+        done_items = sum(1 for e in self.entries if e.done)
+        total_ex = sum(
+            (e.estimate.suggested_exalted * e.estimate.stack_size)
+            for e in self.entries
+            if e.estimate is not None
+        )
+        div_rate = float(self.config.currency_rates.get("divine", 120.0))
+        total_str = format_compact_ex(total_ex, divine_rate=div_rate)
+        self.totals_lbl.configure(
+            text=f"Queue: {total_items} | Priced: {done_items}/{total_items} | Est. Total: ~{total_str}"
+        )
+        self.hud_progress_lbl.configure(text=f"{done_items}/{total_items} priced")
+
+    # ------------------------------------------------------------------
+    # User Actions
+    # ------------------------------------------------------------------
+    def _current_entry(self) -> Optional[QueueEntry]:
+        if self._selected_entry_id is None:
+            return None
+        return self.entries_by_id.get(self._selected_entry_id)
+
+    def _nudge_selected_price(
+        self,
+        *,
+        delta_amount: float = 0.0,
+        delta_pct: float = 0.0,
+        cycle_currency: bool = False,
+    ) -> None:
+        entry = self._current_entry()
+        if not entry or not entry.estimate:
+            self._set_status("No price estimate to adjust yet.")
+            return
+        entry.estimate = nudge_estimate(
+            entry.estimate,
+            self.config,
+            delta_amount=delta_amount,
+            delta_pct=delta_pct,
+            cycle_currency=cycle_currency,
+        )
+        self._refresh_entry_ui(entry.entry_id)
+        self._save_queue()
+        text = (
+            entry.estimate.paste_note
+            if self.config.copy_format == "note"
+            else entry.estimate.paste_number
+        )
+        self._write_clipboard(text)
+        self._set_status(
+            f"Adjusted to {entry.estimate.display_price} — copied '{text}' to clipboard"
+        )
+
+    def _copy_selected_price(self, mode: str = "number") -> None:
+        entry = self._current_entry()
+        if not entry or not entry.estimate:
+            self._set_status("No price estimate available to copy yet.")
+            return
+        text = entry.estimate.paste_note if mode == "note" else entry.estimate.paste_number
+        self._write_clipboard(text)
+        self._set_status(f"Copied '{text}' to clipboard — paste into PoE 2 price box (Ctrl+V)")
+
+    def _open_selected_trade_url(self) -> None:
+        entry = self._current_entry()
+        if not entry or not entry.search_result or not entry.search_result.trade_url:
+            self._set_status("No poe2trade search URL available for this item yet.")
+            return
+        webbrowser.open(entry.search_result.trade_url)
+
+    def _mark_done_and_next(self) -> None:
+        entry = self._current_entry()
+        if not entry:
+            return
+        entry.done = True
+        self._refresh_entry_ui(entry.entry_id)
+
+        # Find next unpriced/undone item in queue
+        idx = self.entries.index(entry)
+        candidates = self.entries[idx + 1 :] + self.entries[:idx]
+        next_entry = next((e for e in candidates if not e.done), None)
+        if next_entry:
+            self._select_entry(next_entry.entry_id)
+            if next_entry.estimate:
+                text = (
+                    next_entry.estimate.paste_note
+                    if self.config.copy_format == "note"
+                    else next_entry.estimate.paste_number
+                )
+                self._write_clipboard(text)
+                self._set_status(
+                    f"Done ✓ Next: {next_entry.item.display_name} — copied '{text}' to clipboard"
+                )
+            else:
+                self._set_status(f"Done ✓ Selected next: {next_entry.item.display_name}")
+        else:
+            self._set_status("All items in the stash queue are marked priced ✓")
+        self._save_queue()
+
+    def _recheck_selected(self) -> None:
+        entry = self._current_entry()
+        if not entry:
+            return
+        entry.status = "Queued"
+        entry.error_message = ""
+        self._refresh_entry_ui(entry.entry_id)
+        self._work_queue.put(entry.entry_id)
+
+    def _remove_selected(self) -> None:
+        entry = self._current_entry()
+        if not entry:
+            return
+        iid = str(entry.entry_id)
+        if self.queue_tree.exists(iid):
+            self.queue_tree.delete(iid)
+        self.entries.remove(entry)
+        del self.entries_by_id[entry.entry_id]
+        self._selected_entry_id = None
+        if self.entries:
+            self._select_entry(self.entries[-1].entry_id)
+        else:
+            self.insp_name_lbl.configure(text="No item selected", fg=COLORS["gold"])
+            self.insp_meta_lbl.configure(text="Copy any item in Path of Exile 2 with Ctrl+C to appraise it.")
+            self.insp_price_lbl.configure(text="—", fg=COLORS["gold_bright"])
+            self.insp_conf_lbl.configure(text="", bg=COLORS["card"])
+            self.insp_tier_lbl.configure(text="", bg=COLORS["card"])
+            self.insp_range_lbl.configure(text="")
+            self.hud_item_lbl.configure(text="Waiting for Ctrl+C item...", fg=COLORS["text"])
+            self.hud_price_lbl.configure(text="—", fg=COLORS["gold_bright"])
+            self.hud_meta_lbl.configure(text="")
+            self.hud_tier_lbl.configure(text="", bg=COLORS["panel"])
+        self._update_totals()
+        self._save_queue()
+
+    def _clear_queue(self) -> None:
+        if not self.entries:
+            return
+        for iid in self.queue_tree.get_children():
+            self.queue_tree.delete(iid)
+        self.entries.clear()
+        self.entries_by_id.clear()
+        self._selected_entry_id = None
+        self.insp_name_lbl.configure(text="Queue cleared", fg=COLORS["gold"])
+        self.insp_meta_lbl.configure(text="Hover an item in PoE 2 and press Ctrl+C to start a new batch.")
+        self.insp_price_lbl.configure(text="—", fg=COLORS["gold_bright"])
+        self.insp_conf_lbl.configure(text="", bg=COLORS["card"])
+        self.insp_tier_lbl.configure(text="", bg=COLORS["card"])
+        self.insp_range_lbl.configure(text="")
+        self.hud_item_lbl.configure(text="Waiting for Ctrl+C item...", fg=COLORS["text"])
+        self.hud_price_lbl.configure(text="—", fg=COLORS["gold_bright"])
+        self.hud_meta_lbl.configure(text="")
+        self.hud_tier_lbl.configure(text="", bg=COLORS["panel"])
+        for iid in self.comps_tree.get_children():
+            self.comps_tree.delete(iid)
+        for child in self.mods_inner.winfo_children():
+            child.destroy()
+        self._update_totals()
+        self._save_queue()
+
+    def on_settings_saved(self) -> None:
+        if hasattr(self, "my_account_var"):
+            self.my_account_var.set(self.config.account_name)
+        self._refresh_rates_badge()
+        self.recalculate_all_estimates(quiet=False)
+
+    def recalculate_all_estimates(self, quiet: bool = False) -> None:
+        """Re-run pricing math on all fetched items after settings change (no extra API calls)."""
+        for entry in self.entries:
+            if entry.search_result:
+                entry.estimate = estimate_price(entry.item, entry.search_result, self.config)
+                entry.status = "Priced" if entry.estimate else "No Comps"
+                self._refresh_entry_ui(entry.entry_id)
+        self._save_queue()
+        if not quiet:
+            self._set_status("Settings saved & price estimates recalculated.")
+
+    def _export_csv(self) -> None:
+        if not self.entries:
+            self._modal_open = True
+            self._enforce_win32_topmost(False)
+            try:
+                messagebox.showinfo("Export CSV", "Your queue is empty.", parent=self.root)
+            finally:
+                self._modal_open = False
+                if self.config.compact_mode or self.config.always_on_top:
+                    self._enforce_win32_topmost(True)
+            return
+
+        self._modal_open = True
+        self._enforce_win32_topmost(False)
+        try:
+            path_str = filedialog.asksaveasfilename(
+                parent=self.root,
+                title="Export Stash Appraisal Queue",
+                defaultextension=".csv",
+                initialfile=f"poe2_stash_prices_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+                filetypes=[("CSV files", "*.csv")],
+            )
+        finally:
+            self._modal_open = False
+            if self.config.compact_mode or self.config.always_on_top:
+                self._enforce_win32_topmost(True)
+        if not path_str:
+            return
+        with Path(path_str).open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(
+                [
+                    "Index",
+                    "Item",
+                    "Rarity",
+                    "Class",
+                    "Stack",
+                    "Suggested Amount",
+                    "Currency",
+                    "Suggested Exalted (Each)",
+                    "Confidence",
+                    "Priced",
+                    "Trade URL",
+                ]
+            )
+            for e in self.entries:
+                writer.writerow(
+                    [
+                        e.entry_id,
+                        e.item.display_name,
+                        e.item.rarity,
+                        e.item.item_class,
+                        e.item.stack_size,
+                        e.estimate.paste_number if e.estimate else "",
+                        e.estimate.suggested_currency if e.estimate else "",
+                        round(e.estimate.suggested_exalted, 2) if e.estimate else "",
+                        e.estimate.confidence if e.estimate else "",
+                        "Yes" if e.done else "No",
+                        e.search_result.trade_url if e.search_result else "",
+                    ]
+                )
+        self._set_status(f"Exported {len(self.entries)} items to {Path(path_str).name}")
+
+    def _set_status(self, message: str) -> None:
+        if hasattr(self, "status_lbl"):
+            self.status_lbl.configure(text=message)
+        entry = self._current_entry()
+        if entry and entry.status == "Searching" and hasattr(self, "hud_meta_lbl"):
+            self.hud_meta_lbl.configure(text=message[:44])
+            if hasattr(self, "insp_range_lbl"):
+                self.insp_range_lbl.configure(text=message)
+
+    def _on_close(self) -> None:
+        self._capture_full_window_size()
+        self._stop_event.set()
+        self._save_queue()
+        self.config.save()
+        self.root.destroy()
+
+
+def main() -> None:
+    root = tk.Tk()
+    PoE2CompanionApp(root)
+    root.mainloop()
