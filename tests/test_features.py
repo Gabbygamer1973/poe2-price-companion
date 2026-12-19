@@ -280,6 +280,52 @@ Item Level: 81
         self.assertEqual(instant.listing_type_label, "Instant Buyout")
         self.assertEqual(whisper.listing_type_label, "Whisper (Tab)")
 
+    def test_low_ilvl_fractured_boot_uses_explicit_and_caps_movement_speed(self):
+        raw = """Item Class: Boots
+Rarity: Rare
+Ambush Goad
+Secured Leggings
+--------
+Item Level: 21
+--------
+{ Fractured Prefix Modifier "Stallion's" (Tier: 4) — Speed }
+20% increased Movement Speed
+{ Prefix Modifier "Healthy" (Tier: 8) — Life }
++26(20-29) to maximum Life"""
+        item = parse_item_text(raw)
+        assert item is not None
+        cfg = AppConfig()
+        with tempfile.TemporaryDirectory() as tmp:
+            client = PoE2TradeClient(cfg, cache_dir=Path(tmp))
+            idx = StatIndex()
+            idx.load_from_api_payload(
+                {
+                    "result": [
+                        {
+                            "id": "explicit",
+                            "label": "Explicit",
+                            "entries": [
+                                {"id": "explicit.stat_2250533757", "text": "#% increased Movement Speed"},
+                                {"id": "explicit.stat_3299347043", "text": "# to maximum Life"},
+                            ],
+                        },
+                        {
+                            "id": "fractured",
+                            "label": "Fractured",
+                            "entries": [
+                                {"id": "fractured.stat_2250533757", "text": "#% increased Movement Speed"},
+                            ],
+                        },
+                    ]
+                }
+            )
+            client.stats = idx
+            q, _ = client.build_search_query(item)
+        stat_filters = q["query"]["stats"][0]["filters"]
+        ms = next(f for f in stat_filters if "2250533757" in f["id"])
+        self.assertEqual(ms["id"], "explicit.stat_2250533757")
+        self.assertEqual(ms["value"]["max"], 20)
+
 
 if __name__ == "__main__":
     unittest.main()

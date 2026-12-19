@@ -436,11 +436,19 @@ class StatIndex:
                     self._fallback[norm] = str(stat_id)
         self.loaded = bool(self._fallback)
 
-    def resolve(self, mod: ParsedMod, item_category: Optional[str] = None) -> Optional[str]:
+    def resolve(
+        self,
+        mod: ParsedMod,
+        item_category: Optional[str] = None,
+        *,
+        prefer_explicit_for_fractured: bool = False,
+    ) -> Optional[str]:
         if mod.stat_id:
+            if prefer_explicit_for_fractured and mod.stat_id.startswith("fractured."):
+                return "explicit." + mod.stat_id[len("fractured.") :]
             return mod.stat_id
         norm = _normalize_stat_key(mod.template)
-        kind = mod.kind.lower()
+        kind = "explicit" if (prefer_explicit_for_fractured and mod.kind.lower() == "fractured") else mod.kind.lower()
 
         # On armour and weapons, PoE 2 trade2 tags local defense/attack mods with " (local)"
         candidates = [norm]
@@ -785,13 +793,22 @@ class PoE2TradeClient:
             if type_sub:
                 filters["type_filters"] = {"filters": type_sub}
 
+            # Low-iLvl fractured items (< 75) aren't endgame crafting bases; match their stats as
+            # regular explicit mods so a leveling boot doesn't compare against iLvl 82 fractured bases.
+            low_ilvl_fractured = item.item_level is not None and item.item_level < 75
+
             # Map enabled mods to stat filters
             enabled_mods = [m for m in item.mods if m.enabled]
             resolved_mods: List[Tuple[ParsedMod, str]] = []
             for mod in enabled_mods:
-                sid = self.stats.resolve(mod, item_category=item.trade_category)
+                sid = self.stats.resolve(
+                    mod,
+                    item_category=item.trade_category,
+                    prefer_explicit_for_fractured=low_ilvl_fractured,
+                )
                 if sid:
-                    mod.stat_id = sid
+                    if not low_ilvl_fractured:
+                        mod.stat_id = sid
                     resolved_mods.append((mod, sid))
 
             resolved_mods.sort(
@@ -808,8 +825,18 @@ class PoE2TradeClient:
                 filt: Dict[str, Any] = {"id": sid, "disabled": False}
                 if val is not None and val > 0:
                     min_v = math.floor(val * ratio)
+                    val_obj: Dict[str, Any] = {}
                     if min_v >= 1:
-                        filt["value"] = {"min": min_v}
+                        val_obj["min"] = min_v
+                    # Cap upper bound on tier-cliff stats (Movement Speed, +Skill Levels) and
+                    # endgame fractured stats so lower-tier rolls don't match T1 endgame bases.
+                    lower_mod = mod.text.lower()
+                    if "movement speed" in lower_mod or "level of all" in lower_mod:
+                        val_obj["max"] = math.ceil(val)
+                    elif sid.startswith("fractured."):
+                        val_obj["max"] = math.ceil(val * 1.15)
+                    if val_obj:
+                        filt["value"] = val_obj
                 stat_filters.append(filt)
                 used_mods.append(mod.text)
                 if len(stat_filters) >= limit_mods:
