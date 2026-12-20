@@ -15,7 +15,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
-from . import APP_ID, APP_MUTEX_NAME, APP_NAME, __version__
+from . import APP_ID, APP_MUTEX_NAME, APP_NAME, DONATE_URL, __version__
 from .clipboard_win import (
     acquire_single_instance_mutex,
     apply_windows_dark_chrome,
@@ -1044,6 +1044,14 @@ class PoE2CompanionApp:
         self.status_combo.bind("<<ComboboxSelected>>", self._on_trade_status_changed)
 
         # Right-side toolbar controls
+        make_button(
+            toolbar,
+            "♥ Support",
+            self._open_donate_url,
+            variant="accent_text",
+            size="md",
+        ).pack(side="right", padx=(6, 0))
+
         make_button(toolbar, "Settings", self._open_settings, variant="secondary", size="md").pack(
             side="right", padx=(6, 0)
         )
@@ -1881,6 +1889,10 @@ class PoE2CompanionApp:
         entry = self._current_entry()
         if entry and entry.status in ("No Comps", "Error"):
             self._recheck_selected()
+
+    def _open_donate_url(self) -> None:
+        webbrowser.open(DONATE_URL)
+        self._set_status("Opened Buy Me a Coffee — thank you for supporting PoE 2 Price Companion!")
 
     def _open_settings(self) -> None:
         self._modal_open = True

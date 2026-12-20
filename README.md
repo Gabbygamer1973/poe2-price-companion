@@ -4,6 +4,8 @@
 
 # PoE 2 Price Companion
 
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support%20Development-e2ba6c?style=for-the-badge&logo=buy-me-a-coffee&logoColor=0d1016)](https://buymeacoffee.com/gabbygamer)
+
 A fast, lightweight, **ToS-compliant** native Windows desktop companion and always-on-top HUD for **Path of Exile 2**.
 
 ## Why It's ToS-Safe
@@ -81,6 +83,14 @@ Output: `dist\PoE2PriceCompanion.exe` (plus `.sha256` checksum).
 ```powershell
 python -m unittest discover -s tests -t . -v
 ```
+
+---
+
+## Support Development
+
+**PoE 2 Price Companion** is 100% free and open-source. If it's saving you time pricing stash tabs in Wraeclast and you'd like to support ongoing updates:
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-gabbygamer-e2ba6c?style=for-the-badge&logo=buy-me-a-coffee&logoColor=0d1016)](https://buymeacoffee.com/gabbygamer)
 
 ---
 
