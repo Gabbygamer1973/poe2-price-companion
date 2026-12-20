@@ -8,6 +8,8 @@
 
 A fast, lightweight, **ToS-compliant** native Windows desktop companion and always-on-top HUD for **Path of Exile 2**.
 
+📖 **[Read the Full User Guide](USER_GUIDE.md)** — quick start, side-by-side item comparison, live whole-number currency conversions, My Listings setup, and Settings reference.
+
 ## Why It's ToS-Safe
 Grinding Gear Games prohibits automated in-game clicking, stash sweeping, or memory reading. **PoE 2 Price Companion** never injects into the game, never reads memory, and never sends automated inputs to PoE 2:
 1. Hover items in your stash or Ange's market and press **`Ctrl+C`** (or **`Ctrl+Alt+C`**) yourself.

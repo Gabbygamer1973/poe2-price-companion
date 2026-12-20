@@ -6,7 +6,12 @@ from pathlib import Path
 
 from poe2_companion.config import AppConfig
 from poe2_companion.parser import parse_item_text
-from poe2_companion.trade_api import PoE2TradeClient, RateLimiter, StatIndex
+from poe2_companion.trade_api import (
+    PoE2TradeClient,
+    RateLimiter,
+    StatIndex,
+    extract_poesessid,
+)
 
 
 class TestTradeAPI(unittest.TestCase):
@@ -101,6 +106,20 @@ Item Level: 79
         }
         rl.update_from_headers(headers)
         self.assertIn("2/5", rl.last_status)
+
+    def test_extract_poesessid_handles_bare_devtools_row_and_cookie_header(self):
+        expected = "0123456789abcdef0123456789abcdef"
+        # Bare 32-char hex
+        self.assertEqual(extract_poesessid(f"  {expected.upper()}  "), expected)
+        # Chrome/Edge DevTools copied table row
+        row = f"POESESSID\t{expected}\t.pathofexile.com\t/\t2027-01-01\t41\t✓\t✓"
+        self.assertEqual(extract_poesessid(row), expected)
+        # Cookie header / cURL snippet
+        hdr = f"Cookie: cf_clearance=xyz; POESESSID={expected}; other=1"
+        self.assertEqual(extract_poesessid(hdr), expected)
+        # Rejects non-POESESSID text
+        self.assertIsNone(extract_poesessid("Item Class: Boots\nRarity: Rare"))
+        self.assertIsNone(extract_poesessid("too_short_12345"))
 
 
 if __name__ == "__main__":

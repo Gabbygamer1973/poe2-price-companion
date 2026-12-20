@@ -75,6 +75,18 @@ class TradeListing:
     item_name: str = ""
     item_level: Optional[int] = None
     corrupted: bool = False
+    base_type: str = ""
+    rarity: str = ""
+    item_class: str = ""
+    properties: List[str] = field(default_factory=list)
+    requirements: List[str] = field(default_factory=list)
+    enchant_mods: List[str] = field(default_factory=list)
+    rune_mods: List[str] = field(default_factory=list)
+    implicit_mods: List[str] = field(default_factory=list)
+    fractured_mods: List[str] = field(default_factory=list)
+    desecrated_mods: List[str] = field(default_factory=list)
+    explicit_mods: List[str] = field(default_factory=list)
+    sockets_count: int = 0
 
 
 @dataclass
@@ -135,6 +147,26 @@ FRAME_TYPE_TO_RARITY: Dict[int, str] = {
 
 
 POE2_MARKUP_RE = re.compile(r"\[(?:[^|\]]+\|)?([^\]]+)\]")
+
+
+_POESESSID_BARE_RE = re.compile(r"^\s*['\"]?([0-9a-fA-F]{32})['\"]?\s*$")
+_POESESSID_KV_RE = re.compile(
+    r"poesessid[\s:=,\"']+([0-9a-fA-F]{32})\b",
+    re.IGNORECASE,
+)
+
+
+def extract_poesessid(text: str) -> Optional[str]:
+    """Extract a valid 32-character hex POESESSID from bare hex, DevTools rows, or Cookie headers."""
+    if not text or not isinstance(text, str):
+        return None
+    bare = _POESESSID_BARE_RE.match(text)
+    if bare:
+        return bare.group(1).lower()
+    kv = _POESESSID_KV_RE.search(text)
+    if kv:
+        return kv.group(1).lower()
+    return None
 
 
 def _clean_poe2_markup(text: str) -> str:
@@ -230,6 +262,111 @@ def parsed_item_from_my_listing(ml: MyListing) -> Optional[ParsedItem]:
         item_level=ml.item_level,
         corrupted=ml.corrupted,
         mods=extracted_mods,
+    )
+
+
+def _extract_poe2_mod_texts(raw_list: Any) -> List[str]:
+    """Extract clean human-readable mod lines from GGG's string or dict-based PoE 2 mod arrays."""
+    out: List[str] = []
+    if not isinstance(raw_list, list):
+        return out
+    for entry in raw_list:
+        if isinstance(entry, dict):
+            desc = _clean_poe2_markup(str(entry.get("description") or ""))
+        else:
+            desc = _clean_poe2_markup(str(entry or ""))
+        if desc:
+            out.append(desc)
+    return out
+
+
+def _extract_poe2_properties(raw_props: Any) -> List[str]:
+    """Format GGG item properties/requirements arrays into readable tooltip lines."""
+    out: List[str] = []
+    if not isinstance(raw_props, list):
+        return out
+    for prop in raw_props:
+        if not isinstance(prop, dict):
+            continue
+        raw_name = _clean_poe2_markup(str(prop.get("name") or "")).strip()
+        raw_vals = prop.get("values") or []
+        val_parts: List[str] = []
+        if isinstance(raw_vals, list):
+            for v in raw_vals:
+                if isinstance(v, (list, tuple)) and v:
+                    s = _clean_poe2_markup(str(v[0] or "")).strip()
+                    if s:
+                        val_parts.append(s)
+                elif isinstance(v, str) and v.strip():
+                    val_parts.append(_clean_poe2_markup(v).strip())
+        if not raw_name:
+            continue
+        if "{0}" in raw_name:
+            formatted = raw_name
+            for idx, vp in enumerate(val_parts):
+                formatted = formatted.replace(f"{{{idx}}}", vp)
+            out.append(formatted)
+        elif val_parts:
+            clean_name = raw_name.rstrip(":")
+            out.append(f"{clean_name}: {', '.join(val_parts)}")
+        else:
+            out.append(raw_name)
+    return out
+
+
+def _listing_from_fetch_entry(entry: Dict[str, Any]) -> Optional[TradeListing]:
+    """Build a rich TradeListing (including item properties and mods) from a /trade2/fetch entry."""
+    if not isinstance(entry, dict):
+        return None
+    listing = entry.get("listing") or {}
+    price = listing.get("price") or {}
+    amount = price.get("amount")
+    currency = price.get("currency")
+    if amount is None or not currency:
+        return None
+    try:
+        amount_f = float(amount)
+    except (TypeError, ValueError):
+        return None
+    if amount_f <= 0:
+        return None
+
+    item_data = entry.get("item") or {}
+    account = (listing.get("account") or {}).get("name", "unknown")
+    name = _clean_poe2_markup(str(item_data.get("name") or "")).strip()
+    base_type = _clean_poe2_markup(
+        str(item_data.get("baseType") or item_data.get("typeLine") or "")
+    ).strip()
+    rarity = FRAME_TYPE_TO_RARITY.get(int(item_data.get("frameType", 2) or 2), "Rare")
+    item_class = (
+        _item_class_from_icon_url(str(item_data.get("icon") or ""))
+        or _guess_item_class(base_type, rarity)
+    )
+    sockets = item_data.get("sockets")
+    sockets_count = len(sockets) if isinstance(sockets, list) else 0
+
+    return TradeListing(
+        listing_id=str(entry.get("id", "")),
+        amount=amount_f,
+        currency=str(currency).lower(),
+        account_name=str(account),
+        indexed=str(listing.get("indexed", "")),
+        price_type=str(price.get("type", "~price")),
+        item_name=name or base_type,
+        item_level=item_data.get("ilvl"),
+        corrupted=bool(item_data.get("corrupted", False)),
+        base_type=base_type,
+        rarity=rarity,
+        item_class=item_class,
+        properties=_extract_poe2_properties(item_data.get("properties")),
+        requirements=_extract_poe2_properties(item_data.get("requirements")),
+        enchant_mods=_extract_poe2_mod_texts(item_data.get("enchantMods")),
+        rune_mods=_extract_poe2_mod_texts(item_data.get("runeMods")),
+        implicit_mods=_extract_poe2_mod_texts(item_data.get("implicitMods")),
+        fractured_mods=_extract_poe2_mod_texts(item_data.get("fracturedMods")),
+        desecrated_mods=_extract_poe2_mod_texts(item_data.get("desecratedMods")),
+        explicit_mods=_extract_poe2_mod_texts(item_data.get("explicitMods")),
+        sockets_count=sockets_count,
     )
 
 
@@ -1040,36 +1177,9 @@ class PoE2TradeClient:
 
         listings: List[TradeListing] = []
         for entry in fetch_resp.get("result", []):
-            if not isinstance(entry, dict):
-                continue
-            listing = entry.get("listing") or {}
-            price = listing.get("price") or {}
-            amount = price.get("amount")
-            currency = price.get("currency")
-            if amount is None or not currency:
-                continue
-            try:
-                amount_f = float(amount)
-            except (TypeError, ValueError):
-                continue
-            if amount_f <= 0:
-                continue
-
-            item_data = entry.get("item") or {}
-            account = (listing.get("account") or {}).get("name", "unknown")
-            listings.append(
-                TradeListing(
-                    listing_id=str(entry.get("id", "")),
-                    amount=amount_f,
-                    currency=str(currency).lower(),
-                    account_name=str(account),
-                    indexed=str(listing.get("indexed", "")),
-                    price_type=str(price.get("type", "~price")),
-                    item_name=str(item_data.get("name") or item_data.get("typeLine") or ""),
-                    item_level=item_data.get("ilvl"),
-                    corrupted=bool(item_data.get("corrupted", False)),
-                )
-            )
+            parsed_listing = _listing_from_fetch_entry(entry)
+            if parsed_listing is not None:
+                listings.append(parsed_listing)
 
         self._append_lookup_log(item, final_payload, total, len(listings), note or "ok")
         return TradeSearchResult(
@@ -1167,6 +1277,43 @@ class PoE2TradeClient:
         elif last_error is not None:
             raise last_error
         return updated
+
+    def verify_poesessid(self, candidate: str) -> Tuple[bool, str]:
+        """Verify a candidate POESESSID against pathofexile.com/my-account without saving it.
+
+        Returns:
+            (True, account_name) if valid and signed in, else (False, error_message).
+        """
+        cleaned = extract_poesessid(candidate)
+        if not cleaned:
+            return False, "Not a valid 32-character hex POESESSID."
+        headers = {
+            "User-Agent": self.config.user_agent,
+            "Accept": "text/html,application/xhtml+xml",
+            "Cookie": f"POESESSID={cleaned}",
+        }
+        req = urllib.request.Request(f"{BASE_URL}/my-account", headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                final_url = resp.geturl()
+                body = resp.read().decode("utf-8", errors="ignore")
+        except urllib.error.HTTPError as exc:
+            return False, f"pathofexile.com returned HTTP {exc.code}."
+        except Exception as exc:
+            return False, f"Could not reach pathofexile.com: {exc}"
+
+        if "/login" in final_url.lower():
+            return False, "Session expired or invalid — make sure you are signed in on pathofexile.com."
+
+        m = re.search(r"/account/view-profile/([^/?#]+)", final_url)
+        if not m:
+            m = re.search(r"/account/view-profile/([^\"'/?#]+)", body)
+        if not m:
+            return False, "Could not confirm login — make sure you copied the active POESESSID value."
+
+        slug = urllib.parse.unquote(m.group(1))
+        acct = re.sub(r"-(\d{4})$", r"#\1", slug) if re.search(r"-\d{4}$", slug) else slug
+        return True, acct
 
     def detect_account_name(
         self, status_cb: Optional[Callable[[str], None]] = None

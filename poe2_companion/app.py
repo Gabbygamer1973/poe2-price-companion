@@ -15,7 +15,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
-from . import APP_ID, APP_MUTEX_NAME, APP_NAME, DONATE_URL, __version__
+from . import APP_ID, APP_MUTEX_NAME, APP_NAME, DONATE_URL, USER_GUIDE_URL, __version__
 from .clipboard_win import (
     acquire_single_instance_mutex,
     apply_windows_dark_chrome,
@@ -32,6 +32,14 @@ from .clipboard_win import (
     write_clipboard_text,
 )
 from .config import RESOURCE_DIR, AppConfig
+from .item_compare import (
+    MOD_GROUP_ORDER,
+    ItemCardData,
+    ModDiffLine,
+    build_card_from_parsed_item,
+    build_card_from_trade_listing,
+    compare_item_cards,
+)
 from .parser import ParsedItem, is_poe2_item_text, parse_item_text
 from .pricing import (
     PriceEstimate,
@@ -51,7 +59,9 @@ from .trade_api import (
     MyListing,
     PoE2TradeClient,
     TradeAPIError,
+    TradeListing,
     TradeSearchResult,
+    extract_poesessid,
     parsed_item_from_my_listing,
 )
 from .updater import (
@@ -428,10 +438,30 @@ class SettingsDialog(tk.Toplevel):
         r_fld("Stale listing alert (hrs):", self._entry(right_col, self.stale_hours_var))
 
         self.poesessid_var = tk.StringVar(value=config.poesessid)
-        r_fld("POESESSID Cookie:", self._entry(right_col, self.poesessid_var, show="*"))
+        sess_row = tk.Frame(right_col, bg=COLORS["bg"])
+        self._poesessid_entry = self._entry(sess_row, self.poesessid_var, show="*")
+        self._poesessid_entry.configure(width=14)
+        self._poesessid_entry.pack(side="left", fill="x", expand=True)
+        self._sess_hidden = True
+        self._sess_eye_btn = make_button(
+            sess_row,
+            "Show",
+            self._toggle_poesessid_visibility,
+            variant="ghost",
+            size="sm",
+        )
+        self._sess_eye_btn.pack(side="left", padx=(4, 0))
+        make_button(
+            sess_row,
+            "Get...",
+            self._open_poesessid_helper,
+            variant="accent_text",
+            size="sm",
+        ).pack(side="left", padx=(4, 0))
+        r_fld("POESESSID Cookie:", sess_row)
 
         r_note(
-            "POESESSID enables higher rate limits and auto-detects\nyour account for the My Listings tab."
+            "Click 'Get...' for guided 1-copy setup (auto-captures & verifies\nyour session and account name)."
         )
 
         r_sec("APPLICATION UPDATES")
@@ -463,12 +493,38 @@ class SettingsDialog(tk.Toplevel):
             self._check_updates_now,
             variant="accent_text",
             size="sm",
+        ).pack(side="left", padx=(0, 6))
+
+        make_button(
+            btn_frame,
+            "User Guide ↗",
+            lambda: webbrowser.open(USER_GUIDE_URL),
+            variant="ghost",
+            size="sm",
         ).pack(side="left")
 
         make_button(btn_frame, "Cancel", self.destroy, variant="secondary", size="md").pack(
             side="right", padx=(8, 0)
         )
         make_button(btn_frame, "Save Settings", self._save, variant="primary", size="md").pack(side="right")
+
+    def _toggle_poesessid_visibility(self) -> None:
+        self._sess_hidden = not self._sess_hidden
+        self._poesessid_entry.configure(show="*" if self._sess_hidden else "")
+        self._sess_eye_btn.configure(text="Show" if self._sess_hidden else "Hide")
+
+    def _open_poesessid_helper(self) -> None:
+        def _on_apply(sess_id: str, account_name: str) -> None:
+            self.poesessid_var.set(sess_id)
+            if account_name:
+                self.account_var.set(account_name)
+
+        PoeSessIdHelperDialog(
+            self.parent_app,
+            master=self,
+            initial_value=self.poesessid_var.get().strip(),
+            on_apply=_on_apply,
+        )
 
     def _check_updates_now(self) -> None:
         self.destroy()
@@ -533,12 +589,323 @@ class SettingsDialog(tk.Toplevel):
         self.config.copy_format = self.copy_fmt_var.get()
         self.config.account_name = self.account_var.get().strip()
         self.config.stale_hours = stale_hrs
-        self.config.poesessid = self.poesessid_var.get().strip()
+        raw_sess = self.poesessid_var.get().strip()
+        self.config.poesessid = extract_poesessid(raw_sess) or raw_sess
         self.config.auto_check_updates = self.auto_updates_var.get()
         self.config.update_check_interval_hours = update_hrs
         self.config.save()
 
         self.parent_app.on_settings_saved()
+        self.destroy()
+
+
+class PoeSessIdHelperDialog(tk.Toplevel):
+    """Guided 3-step POESESSID helper with live auto-clipboard capture and verification."""
+
+    CHROME_STEPS = (
+        "1. Sign in on pathofexile.com, then press F12 (or Ctrl+Shift+I).",
+        "2. Open the Application tab (click >> if hidden) → Cookies → https://www.pathofexile.com.",
+        "3. Click the POESESSID row (or double-click its Value) and press Ctrl+C — caught automatically!",
+    )
+    FIREFOX_STEPS = (
+        "1. Sign in on pathofexile.com, then press F12 (or Ctrl+Shift+I).",
+        "2. Open the Storage tab → Cookies → https://www.pathofexile.com.",
+        "3. Double-click the Value next to POESESSID and press Ctrl+C — caught automatically!",
+    )
+
+    def __init__(
+        self,
+        app: "PoE2CompanionApp",
+        *,
+        master: Optional[tk.Misc] = None,
+        initial_value: str = "",
+        on_apply=None,
+    ) -> None:
+        super().__init__(master or app.root)
+        self.app = app
+        self._on_apply = on_apply
+        self._verified_account: str = ""
+        self._verifying: bool = False
+        self._poll_after_id: Optional[str] = None
+        self._last_clip_seq: int = get_sequence_number()
+        self._last_seen_id: str = extract_poesessid(initial_value) or ""
+        self._hidden = False
+
+        self.title("Connect Path of Exile Account (POESESSID)")
+        self.configure(bg=COLORS["bg"])
+        self.resizable(False, False)
+        self.transient(master or app.root)
+        self.attributes("-topmost", True)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Escape>", lambda _e: self._on_close())
+
+        outer = tk.Frame(self, bg=COLORS["bg"], padx=18, pady=16)
+        outer.pack(fill="both", expand=True)
+
+        tk.Label(
+            outer,
+            text="Connect Your Path of Exile Account",
+            bg=COLORS["bg"],
+            fg=COLORS["gold_bright"],
+            font=("Segoe UI Semibold", 12),
+            anchor="w",
+        ).pack(fill="x")
+
+        tk.Label(
+            outer,
+            text=(
+                "Your POESESSID unlocks higher poe2trade rate limits and auto-loads My Listings.\n"
+                "It stays strictly on your PC and is only sent to official pathofexile.com endpoints."
+            ),
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", pady=(2, 12))
+
+        # Step 1: Open site
+        step1 = tk.Frame(
+            outer, bg=COLORS["panel"], padx=12, pady=10, highlightthickness=1, highlightbackground=COLORS["border"]
+        )
+        step1.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            step1,
+            text="STEP 1 — OPEN PATHOFEXILE.COM IN YOUR BROWSER",
+            bg=COLORS["panel"],
+            fg=COLORS["gold"],
+            font=("Segoe UI Semibold", 8),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+        s1_row = tk.Frame(step1, bg=COLORS["panel"])
+        s1_row.pack(fill="x")
+        make_button(
+            s1_row,
+            "Open pathofexile.com/my-account ↗",
+            lambda: webbrowser.open("https://www.pathofexile.com/my-account"),
+            variant="primary",
+            size="sm",
+        ).pack(side="left")
+        tk.Label(
+            s1_row,
+            text="  Sign in if needed (Steam / Epic / GGG)",
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+        ).pack(side="left")
+
+        # Step 2: Browser-specific copy steps
+        step2 = tk.Frame(
+            outer, bg=COLORS["panel"], padx=12, pady=10, highlightthickness=1, highlightbackground=COLORS["border"]
+        )
+        step2.pack(fill="x", pady=(0, 8))
+
+        s2_hdr = tk.Frame(step2, bg=COLORS["panel"])
+        s2_hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            s2_hdr,
+            text="STEP 2 — COPY YOUR POESESSID COOKIE",
+            bg=COLORS["panel"],
+            fg=COLORS["gold"],
+            font=("Segoe UI Semibold", 8),
+        ).pack(side="left")
+        self._btn_ff = make_button(
+            s2_hdr, "Firefox", lambda: self._set_browser("firefox"), variant="ghost", size="sm"
+        )
+        self._btn_ff.pack(side="right")
+        self._btn_chr = make_button(
+            s2_hdr, "Chrome / Edge / Brave", lambda: self._set_browser("chrome"), variant="accent_text", size="sm"
+        )
+        self._btn_chr.pack(side="right", padx=(0, 5))
+
+        self._steps_lbl = tk.Label(
+            step2,
+            text="",
+            bg=COLORS["panel"],
+            fg=COLORS["text"],
+            font=("Segoe UI", 9),
+            justify="left",
+            anchor="w",
+            wraplength=500,
+        )
+        self._steps_lbl.pack(fill="x")
+        self._set_browser("chrome")
+
+        # Step 3: Auto-captured / pasted value + live verification
+        step3 = tk.Frame(
+            outer, bg=COLORS["panel"], padx=12, pady=10, highlightthickness=1, highlightbackground=COLORS["border"]
+        )
+        step3.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            step3,
+            text="STEP 3 — AUTO-CAPTURED & VERIFIED",
+            bg=COLORS["panel"],
+            fg=COLORS["gold"],
+            font=("Segoe UI Semibold", 8),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+
+        val_row = tk.Frame(step3, bg=COLORS["panel"])
+        val_row.pack(fill="x")
+        self._sess_var = tk.StringVar(value=self._last_seen_id)
+        self._entry = tk.Entry(
+            val_row,
+            textvariable=self._sess_var,
+            bg=COLORS["card"],
+            fg=COLORS["text"],
+            insertbackground=COLORS["text"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=COLORS["border_bright"],
+            highlightcolor=COLORS["gold"],
+            font=("Consolas", 9),
+            width=36,
+        )
+        self._entry.pack(side="left", fill="x", expand=True)
+
+        make_button(val_row, "Paste", self._paste_now, variant="secondary", size="sm").pack(
+            side="left", padx=(6, 0)
+        )
+        self._test_btn = make_button(
+            val_row, "Verify", self._verify_current, variant="accent_text", size="sm"
+        )
+        self._test_btn.pack(side="left", padx=(6, 0))
+
+        self._status_lbl = tk.Label(
+            step3,
+            text="● Listening for Ctrl+C from your browser... (even a full copied cookie row works!)",
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+            justify="left",
+            wraplength=500,
+        )
+        self._status_lbl.pack(fill="x", pady=(6, 0))
+
+        # Footer buttons
+        footer = tk.Frame(outer, bg=COLORS["bg"])
+        footer.pack(fill="x")
+        make_button(footer, "Cancel", self._on_close, variant="secondary", size="md").pack(
+            side="right", padx=(8, 0)
+        )
+        self._save_btn = make_button(
+            footer, "Save & Connect", self._save_and_close, variant="primary", size="md"
+        )
+        self._save_btn.pack(side="right")
+
+        self.update_idletasks()
+        if sys.platform == "win32":
+            apply_windows_dark_chrome(
+                self.winfo_id(), caption_hex=COLORS["bg"], border_hex=COLORS["border_bright"]
+            )
+        self.grab_set()
+
+        if self._last_seen_id:
+            self._verify_current()
+        self._poll_clipboard()
+
+    def _set_browser(self, which: str) -> None:
+        lines = self.FIREFOX_STEPS if which == "firefox" else self.CHROME_STEPS
+        self._steps_lbl.configure(text="\n".join(lines))
+        if which == "firefox":
+            self._btn_ff.configure(fg=COLORS["gold"])
+            self._btn_chr.configure(fg=COLORS["muted"])
+        else:
+            self._btn_chr.configure(fg=COLORS["gold"])
+            self._btn_ff.configure(fg=COLORS["muted"])
+
+    def _poll_clipboard(self) -> None:
+        if not self.winfo_exists():
+            return
+        seq = get_sequence_number()
+        if seq != self._last_clip_seq:
+            self._last_clip_seq = seq
+            text = self.app._read_clipboard_safe()
+            if text:
+                found = extract_poesessid(text)
+                if found and found != self._last_seen_id:
+                    self._last_seen_id = found
+                    self._sess_var.set(found)
+                    self._status_lbl.configure(
+                        text="✓ Caught POESESSID from clipboard — verifying with pathofexile.com...",
+                        fg=COLORS["amber"],
+                    )
+                    self._verify_current()
+        self._poll_after_id = self.after(300, self._poll_clipboard)
+
+    def _paste_now(self) -> None:
+        text = self.app._read_clipboard_safe() or ""
+        found = extract_poesessid(text)
+        if not found:
+            self._status_lbl.configure(
+                text="Clipboard does not contain a 32-character POESESSID yet.",
+                fg=COLORS["amber"],
+            )
+            return
+        self._last_seen_id = found
+        self._sess_var.set(found)
+        self._verify_current()
+
+    def _verify_current(self) -> None:
+        if self._verifying:
+            return
+        raw = self._sess_var.get().strip()
+        cleaned = extract_poesessid(raw)
+        if not cleaned:
+            self._status_lbl.configure(
+                text="✕ Expected a 32-character hex POESESSID (copy the Value next to POESESSID).",
+                fg=COLORS["red"],
+            )
+            return
+        if cleaned != raw:
+            self._sess_var.set(cleaned)
+        self._last_seen_id = cleaned
+        self._verifying = True
+        self._test_btn.configure(state="disabled", text="Checking...")
+        self._status_lbl.configure(text="↻ Verifying session with pathofexile.com...", fg=COLORS["amber"])
+
+        def _worker() -> None:
+            ok, msg = self.app.client.verify_poesessid(cleaned)
+            self.after(0, lambda o=ok, m=msg: self._on_verified(o, m))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_verified(self, ok: bool, msg: str) -> None:
+        if not self.winfo_exists():
+            return
+        self._verifying = False
+        self._test_btn.configure(state="normal", text="Verify")
+        if ok:
+            self._verified_account = msg
+            self._status_lbl.configure(
+                text=f"✓ Connected as {msg}! Click 'Save & Connect' to finish.",
+                fg=COLORS["green"],
+            )
+        else:
+            self._verified_account = ""
+            self._status_lbl.configure(text=f"✕ {msg}", fg=COLORS["red"])
+
+    def _save_and_close(self) -> None:
+        raw = self._sess_var.get().strip()
+        cleaned = extract_poesessid(raw)
+        if not cleaned:
+            self._status_lbl.configure(
+                text="✕ Please copy or paste a valid 32-character POESESSID first.",
+                fg=COLORS["red"],
+            )
+            return
+        if callable(self._on_apply):
+            self._on_apply(cleaned, self._verified_account)
+        self._on_close()
+
+    def _on_close(self) -> None:
+        if self._poll_after_id is not None:
+            try:
+                self.after_cancel(self._poll_after_id)
+            except tk.TclError:
+                pass
+            self._poll_after_id = None
         self.destroy()
 
 
@@ -785,6 +1152,480 @@ class UpdateDialog(tk.Toplevel):
             self._on_download_failed(str(exc))
 
 
+class ItemInspectDialog(tk.Toplevel):
+    """PoE 2 dark item tooltip card and side-by-side comparable item diff window."""
+
+    MOD_KIND_COLORS = {
+        "enchant": "#5eead4",
+        "rune": "#5eead4",
+        "implicit": "#93b4ff",
+        "fractured": "#e2ba6c",
+        "desecrated": "#6ee7b7",
+        "explicit": "#93b4ff",
+    }
+
+    def __init__(
+        self,
+        parent: "PoE2CompanionApp",
+        *,
+        your_entry: Optional[QueueEntry] = None,
+        comparables: Optional[List[TradeListing]] = None,
+        comp_index: int = 0,
+        mode: str = "single_yours",  # single_yours | single_comp | compare
+    ) -> None:
+        super().__init__(parent.root)
+        self.parent_app = parent
+        self.your_entry = your_entry
+        self.comparables: List[TradeListing] = list(comparables or [])
+        self.comp_index = max(0, min(comp_index, max(0, len(self.comparables) - 1)))
+        self.mode = mode
+
+        self.configure(bg=COLORS["bg"])
+        self.resizable(True, True)
+        self.transient(parent.root)
+        self.attributes("-topmost", True)
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.bind("<Left>", lambda _e: self._step_comp(-1))
+        self.bind("<Right>", lambda _e: self._step_comp(1))
+
+        self._body = tk.Frame(self, bg=COLORS["bg"], padx=14, pady=12)
+        self._body.pack(fill="both", expand=True)
+
+        self._rebuild()
+        self.update_idletasks()
+        if sys.platform == "win32":
+            apply_windows_dark_chrome(
+                self.winfo_id(), caption_hex=COLORS["bg"], border_hex=COLORS["border_bright"]
+            )
+        self._center_near_parent()
+
+    def _center_near_parent(self) -> None:
+        self.update_idletasks()
+        w = max(self.winfo_reqwidth(), 780 if self.mode == "compare" else 400)
+        h = min(max(self.winfo_reqheight(), 360), 680)
+        try:
+            px = self.parent_app.root.winfo_rootx()
+            py = self.parent_app.root.winfo_rooty()
+            pw = self.parent_app.root.winfo_width()
+            ph = self.parent_app.root.winfo_height()
+            x = max(16, px + (pw - w) // 2)
+            y = max(16, py + (ph - h) // 2)
+        except tk.TclError:
+            x, y = 80, 80
+        self.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _step_comp(self, delta: int) -> None:
+        if self.mode == "single_yours" or len(self.comparables) <= 1:
+            return
+        self.comp_index = (self.comp_index + delta) % len(self.comparables)
+        self._rebuild()
+
+    def _switch_mode(self, new_mode: str) -> None:
+        self.mode = new_mode
+        self._rebuild()
+        self._center_near_parent()
+
+    def _build_your_card(self) -> Optional[ItemCardData]:
+        if not self.your_entry:
+            return None
+        div_rate = float(self.parent_app.config.currency_rates.get("divine", 120.0) or 120.0)
+        price_txt = (
+            f"Suggested: {self.your_entry.estimate.format_display(div_rate)}"
+            if self.your_entry.estimate
+            else self.your_entry.status
+        )
+        return build_card_from_parsed_item(
+            self.your_entry.item,
+            price_text=price_txt,
+            badge_text="YOUR ITEM",
+        )
+
+    def _build_comp_card(self) -> Optional[ItemCardData]:
+        if not self.comparables or self.comp_index >= len(self.comparables):
+            return None
+        listing = self.comparables[self.comp_index]
+        fb_rarity = self.your_entry.item.rarity if self.your_entry else "Rare"
+        fb_class = self.your_entry.item.item_class if self.your_entry else ""
+        return build_card_from_trade_listing(
+            listing,
+            relative_age=_relative_age(listing.indexed),
+            fallback_rarity=fb_rarity,
+            fallback_class=fb_class,
+        )
+
+    def _rebuild(self) -> None:
+        for child in self._body.winfo_children():
+            child.destroy()
+
+        your_card = self._build_your_card()
+        comp_card = self._build_comp_card()
+
+        if self.mode == "compare" and your_card and comp_card:
+            self.title(f"Compare — {your_card.title} vs {comp_card.title}")
+            y_diffs, c_diffs = compare_item_cards(your_card, comp_card)
+
+            # Navigation header bar
+            nav = tk.Frame(self._body, bg=COLORS["bg"])
+            nav.pack(fill="x", pady=(0, 8))
+            tk.Label(
+                nav,
+                text="SIDE-BY-SIDE ITEM COMPARISON",
+                bg=COLORS["bg"],
+                fg=COLORS["gold"],
+                font=("Segoe UI Semibold", 9),
+            ).pack(side="left")
+            if len(self.comparables) > 1:
+                make_button(
+                    nav, "Next ▶", lambda: self._step_comp(1), variant="secondary", size="sm"
+                ).pack(side="right")
+                tk.Label(
+                    nav,
+                    text=f"Comp {self.comp_index + 1} / {len(self.comparables)}",
+                    bg=COLORS["bg"],
+                    fg=COLORS["muted"],
+                    font=("Segoe UI Semibold", 8),
+                ).pack(side="right", padx=8)
+                make_button(
+                    nav, "◀ Prev", lambda: self._step_comp(-1), variant="secondary", size="sm"
+                ).pack(side="right")
+
+            cols = tk.Frame(self._body, bg=COLORS["bg"])
+            cols.pack(fill="both", expand=True)
+            cols.columnconfigure(0, weight=1, uniform="cmp")
+            cols.columnconfigure(1, weight=1, uniform="cmp")
+            cols.rowconfigure(0, weight=1)
+
+            left_wrap = tk.Frame(cols, bg=COLORS["bg"])
+            left_wrap.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+            right_wrap = tk.Frame(cols, bg=COLORS["bg"])
+            right_wrap.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+
+            self._render_item_card(
+                left_wrap,
+                your_card,
+                mod_diffs=y_diffs,
+                other_ilvl=comp_card.item_level,
+                is_yours=True,
+            )
+            self._render_item_card(
+                right_wrap,
+                comp_card,
+                mod_diffs=c_diffs,
+                other_ilvl=your_card.item_level,
+                is_yours=False,
+            )
+
+            legend = tk.Label(
+                self._body,
+                text="Diff key:  +N Higher roll   ·   -N Lower roll   ·   = Same roll   ·   ★ Only on this item   (Use ◀/▶ keys to flip comps)",
+                bg=COLORS["bg"],
+                fg=COLORS["muted"],
+                font=("Segoe UI", 8),
+                anchor="w",
+            )
+            legend.pack(fill="x", pady=(8, 0))
+        elif self.mode == "single_comp" and comp_card:
+            self.title(f"Comparable Item — {comp_card.title}")
+            self._render_item_card(self._body, comp_card, is_yours=False)
+        elif your_card:
+            self.title(f"Item Preview — {your_card.title}")
+            self._render_item_card(self._body, your_card, is_yours=True)
+
+        # Footer action bar
+        tk.Frame(self._body, bg=COLORS["border"], height=1).pack(fill="x", pady=(10, 8))
+        footer = tk.Frame(self._body, bg=COLORS["bg"])
+        footer.pack(fill="x")
+
+        if self.mode != "compare" and your_card and comp_card:
+            make_button(
+                footer,
+                "Compare Side-by-Side ↔",
+                lambda: self._switch_mode("compare"),
+                variant="primary",
+                size="sm",
+            ).pack(side="left", padx=(0, 6))
+
+        if self.your_entry and self.your_entry.estimate:
+            est = self.your_entry.estimate
+            make_button(
+                footer,
+                f"Copy Price ({est.paste_number})",
+                lambda: self.parent_app._copy_selected_price("number"),
+                variant="success",
+                size="sm",
+            ).pack(side="left", padx=(0, 6))
+
+        if self.your_entry and self.your_entry.search_result and self.your_entry.search_result.trade_url:
+            url = self.your_entry.search_result.trade_url
+            make_button(
+                footer,
+                "poe2trade ↗",
+                lambda u=url: webbrowser.open(u),
+                variant="accent_text",
+                size="sm",
+            ).pack(side="left")
+
+        make_button(footer, "Close", self.destroy, variant="secondary", size="sm").pack(side="right")
+
+    def _render_item_card(
+        self,
+        parent: tk.Widget,
+        card: ItemCardData,
+        *,
+        mod_diffs: Optional[Dict[str, List[ModDiffLine]]] = None,
+        other_ilvl: Optional[int] = None,
+        is_yours: bool = True,
+    ) -> None:
+        rcolor = RARITY_COLORS.get(card.rarity.lower(), COLORS["text"])
+        shell = tk.Frame(
+            parent,
+            bg=COLORS["panel"],
+            highlightthickness=1,
+            highlightbackground=rcolor,
+        )
+        shell.pack(fill="both", expand=True)
+
+        # Top role + price ribbon
+        ribbon_bg = "#182236" if is_yours else "#1f1d29"
+        ribbon = tk.Frame(shell, bg=ribbon_bg, padx=10, pady=6)
+        ribbon.pack(fill="x")
+        tk.Label(
+            ribbon,
+            text=card.badge_text,
+            bg=ribbon_bg,
+            fg=COLORS["gold"] if is_yours else COLORS["accent"],
+            font=("Segoe UI Semibold", 8),
+            anchor="w",
+        ).pack(side="left")
+        if card.price_text:
+            tk.Label(
+                ribbon,
+                text=card.price_text,
+                bg=ribbon_bg,
+                fg=COLORS["gold_bright"],
+                font=("Segoe UI Semibold", 8),
+                anchor="e",
+            ).pack(side="right")
+
+        # PoE-style centered item title header
+        header_bg = "#131926"
+        header = tk.Frame(shell, bg=header_bg, padx=10, pady=8)
+        header.pack(fill="x")
+        tk.Label(
+            header,
+            text=card.title,
+            bg=header_bg,
+            fg=rcolor,
+            font=("Segoe UI Semibold", 11),
+            wraplength=330,
+            justify="center",
+        ).pack()
+        if card.subtitle:
+            tk.Label(
+                header,
+                text=card.subtitle,
+                bg=header_bg,
+                fg=rcolor,
+                font=("Segoe UI", 9),
+                wraplength=330,
+                justify="center",
+            ).pack()
+        tk.Frame(shell, bg=rcolor, height=1).pack(fill="x")
+
+        # Scrollable tooltip body
+        scroll_wrap = tk.Frame(shell, bg=COLORS["panel"])
+        scroll_wrap.pack(fill="both", expand=True)
+
+        canvas = tk.Canvas(
+            scroll_wrap,
+            bg=COLORS["panel"],
+            highlightthickness=0,
+            yscrollincrement=14,
+            height=340,
+        )
+        vbar = ttk.Scrollbar(
+            scroll_wrap,
+            orient="vertical",
+            command=canvas.yview,
+            style="Dark.Vertical.TScrollbar",
+        )
+        inner = tk.Frame(canvas, bg=COLORS["panel"], padx=12, pady=10)
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.configure(yscrollcommand=vbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vbar.pack(side="right", fill="y", padx=(0, 2), pady=2)
+
+        def _on_wheel(e: tk.Event) -> str:
+            if getattr(e, "delta", 0):
+                steps = -1 * (int(e.delta / 120) or (1 if e.delta > 0 else -1))
+                canvas.yview_scroll(steps * 3, "units")
+            return "break"
+
+        canvas.bind("<MouseWheel>", _on_wheel)
+        inner.bind("<MouseWheel>", _on_wheel)
+
+        def _sep() -> None:
+            tk.Frame(inner, bg=COLORS["border"], height=1).pack(fill="x", pady=6)
+
+        # Class / iLvl / Sockets metadata row
+        meta_row = tk.Frame(inner, bg=COLORS["panel"])
+        meta_row.pack(fill="x")
+        meta_bits: List[str] = []
+        if card.item_class:
+            meta_bits.append(card.item_class)
+        if card.item_level is not None:
+            meta_bits.append(f"iLvl {card.item_level}")
+        if card.sockets_count > 0:
+            meta_bits.append(f"{card.sockets_count} Socket{'s' if card.sockets_count != 1 else ''}")
+        tk.Label(
+            meta_row,
+            text="  ·  ".join(meta_bits) if meta_bits else card.rarity,
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+        ).pack(side="left")
+
+        if (
+            mod_diffs is not None
+            and card.item_level is not None
+            and other_ilvl is not None
+            and card.item_level != other_ilvl
+        ):
+            d_ilvl = card.item_level - other_ilvl
+            fg_c, bg_c = (COLORS["green"], "#123426") if d_ilvl > 0 else (COLORS["red"], "#3b1d20")
+            tk.Label(
+                meta_row,
+                text=f"iLvl {'+' if d_ilvl > 0 else ''}{d_ilvl}",
+                bg=bg_c,
+                fg=fg_c,
+                font=("Segoe UI Semibold", 7),
+                padx=5,
+                pady=1,
+            ).pack(side="right")
+
+        # Properties & Requirements
+        if card.properties or card.requirements:
+            _sep()
+            for prop in card.properties:
+                lbl = tk.Label(
+                    inner,
+                    text=prop,
+                    bg=COLORS["panel"],
+                    fg=COLORS["text"],
+                    font=("Segoe UI", 8),
+                    anchor="w",
+                    justify="left",
+                    wraplength=320,
+                )
+                lbl.pack(fill="x", pady=1)
+                lbl.bind("<MouseWheel>", _on_wheel)
+            if card.requirements:
+                req_lbl = tk.Label(
+                    inner,
+                    text="Requires: " + ", ".join(r.replace("Requires:", "").strip() for r in card.requirements),
+                    bg=COLORS["panel"],
+                    fg=COLORS["muted"],
+                    font=("Segoe UI", 8),
+                    anchor="w",
+                    justify="left",
+                    wraplength=320,
+                )
+                req_lbl.pack(fill="x", pady=(3, 1))
+                req_lbl.bind("<MouseWheel>", _on_wheel)
+
+        # Mod sections
+        rendered_any_mods = False
+        for kind, heading in MOD_GROUP_ORDER:
+            diff_lines = mod_diffs.get(kind) if mod_diffs is not None else None
+            raw_lines = card.mod_groups.get(kind, [])
+            if not diff_lines and not raw_lines:
+                continue
+            _sep()
+            rendered_any_mods = True
+            if kind != "explicit":
+                sec_lbl = tk.Label(
+                    inner,
+                    text=heading.upper(),
+                    bg=COLORS["panel"],
+                    fg=COLORS["muted"],
+                    font=("Segoe UI Semibold", 7),
+                    anchor="w",
+                )
+                sec_lbl.pack(fill="x", pady=(0, 2))
+                sec_lbl.bind("<MouseWheel>", _on_wheel)
+
+            mod_fg = self.MOD_KIND_COLORS.get(kind, "#93b4ff")
+            items_to_draw = (
+                diff_lines
+                if diff_lines is not None
+                else [ModDiffLine(text=t, kind=kind) for t in raw_lines]
+            )
+            for md in items_to_draw:
+                row = tk.Frame(inner, bg=COLORS["panel"])
+                row.pack(fill="x", pady=2)
+                row.bind("<MouseWheel>", _on_wheel)
+
+                text_lbl = tk.Label(
+                    row,
+                    text=md.text,
+                    bg=COLORS["panel"],
+                    fg=mod_fg,
+                    font=("Segoe UI", 9),
+                    anchor="w",
+                    justify="left",
+                    wraplength=275 if mod_diffs is not None else 325,
+                )
+                text_lbl.pack(side="left", fill="x", expand=True)
+                text_lbl.bind("<MouseWheel>", _on_wheel)
+
+                if mod_diffs is not None and md.delta_label:
+                    if md.status == "better":
+                        dfg, dbg = COLORS["green"], "#123426"
+                    elif md.status == "worse":
+                        dfg, dbg = COLORS["red"], "#3b1d20"
+                    elif md.status == "equal":
+                        dfg, dbg = COLORS["accent"], "#172742"
+                    else:  # only_here
+                        dfg, dbg = (COLORS["gold"], "#2c2414") if is_yours else (COLORS["amber"], "#2e2412")
+                    badge = tk.Label(
+                        row,
+                        text=md.delta_label,
+                        bg=dbg,
+                        fg=dfg,
+                        font=("Segoe UI Semibold", 7),
+                        padx=5,
+                        pady=1,
+                    )
+                    badge.pack(side="right", anchor="n", padx=(6, 0))
+                    badge.bind("<MouseWheel>", _on_wheel)
+
+        if not rendered_any_mods and card.missing_details_hint:
+            _sep()
+            hint_lbl = tk.Label(
+                inner,
+                text=card.missing_details_hint,
+                bg=COLORS["panel"],
+                fg=COLORS["muted"],
+                font=("Segoe UI", 8),
+                wraplength=320,
+                justify="left",
+            )
+            hint_lbl.pack(fill="x", pady=4)
+            hint_lbl.bind("<MouseWheel>", _on_wheel)
+
+        if card.corrupted:
+            _sep()
+            tk.Label(
+                inner,
+                text="Corrupted",
+                bg=COLORS["panel"],
+                fg=COLORS["red"],
+                font=("Segoe UI Semibold", 9),
+            ).pack(pady=2)
+
+
 class PoE2CompanionApp:
     """Main Tkinter application supporting Full Queue View and Compact HUD mode."""
 
@@ -796,6 +1637,9 @@ class PoE2CompanionApp:
         self._available_update: Optional[UpdateInfo] = None
         self._checking_updates: bool = False
         self._update_check_after_id: Optional[str] = None
+        self._inspect_dialog: Optional[ItemInspectDialog] = None
+        self._comps_by_iid: Dict[str, TradeListing] = {}
+        self._comps_order: List[TradeListing] = []
 
         self.entries: List[QueueEntry] = []
         self.entries_by_id: Dict[int, QueueEntry] = {}
@@ -1196,6 +2040,7 @@ class PoE2CompanionApp:
 
         self.queue_tree.bind("<<TreeviewSelect>>", self._on_queue_select)
         self.queue_tree.bind("<Double-1>", lambda _e: self._copy_selected_price(mode="number"))
+        self.queue_tree.bind("<Button-3>", self._on_queue_right_click)
 
         # Queue Action Bar
         q_actions = tk.Frame(left_pane, bg=COLORS["bg"], pady=8)
@@ -1438,6 +2283,13 @@ class PoE2CompanionApp:
             fg=COLORS["gold"],
             font=("Segoe UI Semibold", 8),
         ).pack(side="left")
+        tk.Label(
+            comps_header,
+            text="Right-click or double-click to compare",
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+        ).pack(side="right")
 
         self.comps_wrap = tk.Frame(
             right_pane, bg=COLORS["panel"], highlightthickness=1, highlightbackground=COLORS["border"]
@@ -1473,6 +2325,8 @@ class PoE2CompanionApp:
         self.comps_tree.configure(yscrollcommand=c_scroll.set)
         self.comps_tree.pack(side="left", fill="both", expand=True)
         c_scroll.pack(side="right", fill="y", padx=(0, 2), pady=2)
+        self.comps_tree.bind("<Button-3>", self._on_comps_right_click)
+        self.comps_tree.bind("<Double-1>", self._on_comps_double_click)
 
         # TAB 2: My Listings & Sales Tracker
         self.listings_tab_frame = tk.Frame(self.tab_body, bg=COLORS["bg"], padx=14, pady=10)
@@ -1893,6 +2747,27 @@ class PoE2CompanionApp:
     def _open_donate_url(self) -> None:
         webbrowser.open(DONATE_URL)
         self._set_status("Opened Buy Me a Coffee — thank you for supporting PoE 2 Price Companion!")
+
+    def _open_poesessid_helper_from_listings(self) -> None:
+        def _on_apply(sess_id: str, account_name: str) -> None:
+            self.config.poesessid = sess_id
+            if account_name:
+                self.config.account_name = account_name
+                if hasattr(self, "my_account_var"):
+                    self.my_account_var.set(account_name)
+            self.config.save()
+            self._set_status(
+                f"Connected POESESSID" + (f" ({account_name})" if account_name else "") + " — refreshing My Listings..."
+            )
+            self._refresh_my_listings_async()
+
+        self._modal_open = True
+        dlg = PoeSessIdHelperDialog(
+            self,
+            initial_value=self.config.poesessid,
+            on_apply=_on_apply,
+        )
+        dlg.bind("<Destroy>", lambda e: setattr(self, "_modal_open", False) if e.widget is dlg else None)
 
     def _open_settings(self) -> None:
         self._modal_open = True
@@ -2322,6 +3197,14 @@ class PoE2CompanionApp:
             size="sm",
         )
         self.refresh_listings_btn.pack(side="left", padx=(0, 6))
+
+        make_button(
+            top,
+            "Connect POESESSID",
+            self._open_poesessid_helper_from_listings,
+            variant="accent_text",
+            size="sm",
+        ).pack(side="left", padx=(0, 6))
 
         make_button(
             top,
@@ -2869,13 +3752,22 @@ class PoE2CompanionApp:
             return 0
 
         ordered = sorted(entry.search_result.listings, key=_key, reverse=desc)
+        self._populate_comps_tree(ordered)
+        self._update_sort_headers(self.comps_tree, self._comps_headings, col, desc)
+
+    def _populate_comps_tree(self, listings: List[TradeListing]) -> None:
+        self._comps_by_iid.clear()
+        self._comps_order = list(listings)
         for iid in self.comps_tree.get_children():
             self.comps_tree.delete(iid)
-        for r_idx, listing in enumerate(ordered):
+        for r_idx, listing in enumerate(listings):
             amt = int(listing.amount) if listing.amount.is_integer() else round(listing.amount, 2)
+            iid = f"comp_{r_idx}"
+            self._comps_by_iid[iid] = listing
             self.comps_tree.insert(
                 "",
                 "end",
+                iid=iid,
                 values=(
                     f"{amt} {listing.currency}",
                     listing.account_name,
@@ -2884,7 +3776,146 @@ class PoE2CompanionApp:
                 ),
                 tags=("odd_row" if r_idx % 2 else "even_row",),
             )
-        self._update_sort_headers(self.comps_tree, self._comps_headings, col, desc)
+
+    def _make_context_menu(self) -> tk.Menu:
+        return tk.Menu(
+            self.root,
+            tearoff=0,
+            bg=COLORS["card"],
+            fg=COLORS["text"],
+            activebackground="#273552",
+            activeforeground=COLORS["gold_bright"],
+            disabledforeground=COLORS["muted"],
+            relief="flat",
+            bd=1,
+            font=("Segoe UI", 9),
+        )
+
+    def _open_item_inspect_dialog(
+        self,
+        *,
+        your_entry: Optional[QueueEntry],
+        comparables: Optional[List[TradeListing]] = None,
+        comp_index: int = 0,
+        mode: str = "single_yours",
+    ) -> None:
+        if self._inspect_dialog is not None:
+            try:
+                if self._inspect_dialog.winfo_exists():
+                    self._inspect_dialog.destroy()
+            except tk.TclError:
+                pass
+            self._inspect_dialog = None
+
+        dlg = ItemInspectDialog(
+            self,
+            your_entry=your_entry,
+            comparables=comparables,
+            comp_index=comp_index,
+            mode=mode,
+        )
+        self._inspect_dialog = dlg
+
+    def _on_queue_right_click(self, event: tk.Event) -> None:
+        row_id = self.queue_tree.identify_row(event.y)
+        if not row_id:
+            return
+        try:
+            eid = int(row_id)
+        except ValueError:
+            return
+        self._select_entry(eid)
+        entry = self.entries_by_id.get(eid)
+        if not entry:
+            return
+
+        comps = list(self._comps_order) if self._comps_order else (
+            list(entry.search_result.listings) if entry.search_result else []
+        )
+        menu = self._make_context_menu()
+        menu.add_command(
+            label="Inspect Item",
+            command=lambda e=entry, c=comps: self._open_item_inspect_dialog(
+                your_entry=e, comparables=c, comp_index=0, mode="single_yours"
+            ),
+        )
+        menu.add_command(
+            label="Compare Side-by-Side with Top Comparable",
+            state="normal" if comps else "disabled",
+            command=lambda e=entry, c=comps: self._open_item_inspect_dialog(
+                your_entry=e, comparables=c, comp_index=0, mode="compare"
+            ),
+        )
+        menu.add_separator()
+        menu.add_command(
+            label="Copy Suggested Price",
+            state="normal" if entry.estimate else "disabled",
+            command=lambda: self._copy_selected_price("number"),
+        )
+        menu.add_command(label="Re-check Price", command=self._recheck_selected)
+        menu.add_command(
+            label="Open on poe2trade ↗",
+            state="normal" if (entry.search_result and entry.search_result.trade_url) else "disabled",
+            command=self._open_selected_trade_url,
+        )
+        menu.add_separator()
+        menu.add_command(label="Remove from Queue", command=self._remove_selected)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _on_comps_double_click(self, event: tk.Event) -> None:
+        row_id = self.comps_tree.identify_row(event.y)
+        if not row_id or row_id not in self._comps_by_iid:
+            return
+        entry = self._current_entry()
+        if not entry:
+            return
+        listing = self._comps_by_iid[row_id]
+        idx = self._comps_order.index(listing) if listing in self._comps_order else 0
+        self._open_item_inspect_dialog(
+            your_entry=entry,
+            comparables=self._comps_order,
+            comp_index=idx,
+            mode="compare",
+        )
+
+    def _on_comps_right_click(self, event: tk.Event) -> None:
+        row_id = self.comps_tree.identify_row(event.y)
+        if not row_id or row_id not in self._comps_by_iid:
+            return
+        self.comps_tree.selection_set(row_id)
+        self.comps_tree.focus(row_id)
+        entry = self._current_entry()
+        if not entry:
+            return
+        listing = self._comps_by_iid[row_id]
+        idx = self._comps_order.index(listing) if listing in self._comps_order else 0
+
+        menu = self._make_context_menu()
+        menu.add_command(
+            label="Compare Side-by-Side with Your Item",
+            command=lambda e=entry, c=list(self._comps_order), i=idx: self._open_item_inspect_dialog(
+                your_entry=e, comparables=c, comp_index=i, mode="compare"
+            ),
+        )
+        menu.add_command(
+            label="Inspect Comparable Item",
+            command=lambda e=entry, c=list(self._comps_order), i=idx: self._open_item_inspect_dialog(
+                your_entry=e, comparables=c, comp_index=i, mode="single_comp"
+            ),
+        )
+        menu.add_separator()
+        menu.add_command(
+            label="Open Search on poe2trade ↗",
+            state="normal" if (entry.search_result and entry.search_result.trade_url) else "disabled",
+            command=self._open_selected_trade_url,
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
     def _refresh_entry_ui(self, entry_id: int) -> None:
         entry = self.entries_by_id.get(entry_id)
@@ -3024,22 +4055,10 @@ class PoE2CompanionApp:
             self.mods_canvas.configure(scrollregion=bbox)
 
         # Rebuild comparable listings table
-        for iid in self.comps_tree.get_children():
-            self.comps_tree.delete(iid)
         if entry.search_result:
-            for r_idx, listing in enumerate(entry.search_result.listings):
-                amt = int(listing.amount) if listing.amount.is_integer() else round(listing.amount, 2)
-                self.comps_tree.insert(
-                    "",
-                    "end",
-                    values=(
-                        f"{amt} {listing.currency}",
-                        listing.account_name,
-                        _relative_age(listing.indexed),
-                        listing.item_level or "—",
-                    ),
-                    tags=("odd_row" if r_idx % 2 else "even_row",),
-                )
+            self._populate_comps_tree(entry.search_result.listings)
+        else:
+            self._populate_comps_tree([])
 
     def _render_hud(self, entry: QueueEntry) -> None:
         rcolor = RARITY_COLORS.get(entry.item.rarity.lower(), COLORS["text"])
@@ -3205,6 +4224,7 @@ class PoE2CompanionApp:
             self.hud_price_lbl.configure(text="—", fg=COLORS["gold_bright"])
             self.hud_meta_lbl.configure(text="")
             self.hud_tier_lbl.configure(text="", bg=COLORS["panel"])
+            self._populate_comps_tree([])
         self._update_totals()
         self._save_queue()
 
@@ -3221,13 +4241,13 @@ class PoE2CompanionApp:
         self.insp_price_lbl.configure(text="—", fg=COLORS["gold_bright"])
         self.insp_conf_lbl.configure(text="", bg=COLORS["card"])
         self.insp_tier_lbl.configure(text="", bg=COLORS["card"])
+        self.insp_conv_lbl.configure(text="")
         self.insp_range_lbl.configure(text="")
         self.hud_item_lbl.configure(text="Waiting for Ctrl+C item...", fg=COLORS["text"])
         self.hud_price_lbl.configure(text="—", fg=COLORS["gold_bright"])
         self.hud_meta_lbl.configure(text="")
         self.hud_tier_lbl.configure(text="", bg=COLORS["panel"])
-        for iid in self.comps_tree.get_children():
-            self.comps_tree.delete(iid)
+        self._populate_comps_tree([])
         for child in self.mods_inner.winfo_children():
             child.destroy()
         self._update_totals()
