@@ -32,6 +32,7 @@ The simplest ideas are often the most profound."""
         self.assertEqual(item.item_class, "Belts")
         self.assertEqual(item.rarity, "Unique")
         self.assertEqual(item.name, "Ingenuity")
+        self.assertEqual(item.stash_search_name, "Ingenuity")
         self.assertEqual(item.base_type, "Utility Belt")
         self.assertEqual(item.item_level, 81)
         self.assertTrue(item.is_unique)

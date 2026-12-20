@@ -207,6 +207,11 @@ class ParsedItem:
         return self.name or self.base_type
 
     @property
+    def stash_search_name(self) -> str:
+        """Clean name for pasting into PoE 2's stash/inventory search bar (Ctrl+F)."""
+        return (self.name or self.base_type).strip()
+
+    @property
     def is_currency_like(self) -> bool:
         return (
             self.rarity.lower() in {"currency", "divination card"}

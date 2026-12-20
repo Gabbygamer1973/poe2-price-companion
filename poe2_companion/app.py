@@ -416,6 +416,9 @@ class SettingsDialog(tk.Toplevel):
         r_chk("Play soft chime on GOOD / BIG HIT items", self.sound_var)
 
         r_sec("CLIPBOARD & OVERLAY")
+        self.auto_copy_name_var = tk.BooleanVar(value=config.auto_copy_item_name)
+        r_chk("Auto-copy item name on select / Next (for Ctrl+F search)", self.auto_copy_name_var)
+
         self.auto_copy_var = tk.BooleanVar(value=config.auto_copy_price)
         r_chk("Auto-copy suggested price when lookup finishes", self.auto_copy_var)
 
@@ -586,6 +589,7 @@ class SettingsDialog(tk.Toplevel):
         self.config.high_value_ex = good_ex
         self.config.big_hit_ex = bighit_ex
         self.config.play_high_value_sound = self.sound_var.get()
+        self.config.auto_copy_item_name = self.auto_copy_name_var.get()
         self.config.auto_copy_price = self.auto_copy_var.get()
         self.config.copy_format = self.copy_fmt_var.get()
         self.config.account_name = self.account_var.get().strip()
@@ -1372,6 +1376,15 @@ class ItemInspectDialog(tk.Toplevel):
                 size="sm",
             ).pack(side="left", padx=(0, 6))
 
+        if self.your_entry:
+            make_button(
+                footer,
+                "Copy Name",
+                lambda: self.parent_app._copy_selected_name(),
+                variant="secondary",
+                size="sm",
+            ).pack(side="left", padx=(0, 6))
+
         if self.your_entry and self.your_entry.estimate:
             est = self.your_entry.estimate
             make_button(
@@ -1690,6 +1703,7 @@ class PoE2CompanionApp:
         self._mod_vars: List[Tuple[int, tk.BooleanVar]] = []
         self._modal_open: bool = False
         self._switching_mode: bool = False
+        self._programmatic_select: bool = False
         self._active_tab: str = "queue"  # queue | listings
 
         # Table sort states: (column_id, descending)
@@ -2124,8 +2138,10 @@ class PoE2CompanionApp:
             anchor="w",
             justify="left",
             wraplength=390,
+            cursor="hand2",
         )
         self.insp_name_lbl.pack(fill="x")
+        self.insp_name_lbl.bind("<Button-1>", lambda _e: self._copy_selected_name())
 
         self.insp_meta_lbl = tk.Label(
             self.insp_card,
@@ -2244,12 +2260,20 @@ class PoE2CompanionApp:
 
         self.copy_note_btn = make_button(
             copy_row,
-            "Copy ~price Note",
+            "~price Note",
             lambda: self._copy_selected_price("note"),
             variant="ghost",
             size="md",
         )
         self.copy_note_btn.pack(side="left", padx=(0, 6))
+
+        make_button(
+            copy_row,
+            "Copy Name",
+            self._copy_selected_name,
+            variant="secondary",
+            size="md",
+        ).pack(side="left", padx=(0, 6))
 
         self.open_trade_btn = make_button(
             copy_row,
@@ -2490,8 +2514,10 @@ class PoE2CompanionApp:
             fg=COLORS["text"],
             font=("Segoe UI Semibold", 10),
             anchor="w",
+            cursor="hand2",
         )
         self.hud_item_lbl.pack(fill="x", pady=(9, 2))
+        self.hud_item_lbl.bind("<Button-1>", lambda _e: self._copy_selected_name())
 
         mid = tk.Frame(hud_body, bg=COLORS["panel"])
         mid.pack(fill="x")
@@ -4071,6 +4097,11 @@ class PoE2CompanionApp:
                 ),
                 None,
                 (
+                    "Copy Item Name (Stash Search)",
+                    self._copy_selected_name,
+                    True,
+                ),
+                (
                     "Copy Suggested Price",
                     lambda: self._copy_selected_price("number"),
                     entry.estimate is not None,
@@ -4161,10 +4192,14 @@ class PoE2CompanionApp:
     def _select_entry(self, entry_id: int) -> None:
         self._selected_entry_id = entry_id
         iid = str(entry_id)
-        if self.queue_tree.exists(iid):
-            self.queue_tree.selection_set(iid)
-            self.queue_tree.focus(iid)
-            self.queue_tree.see(iid)
+        self._programmatic_select = True
+        try:
+            if self.queue_tree.exists(iid):
+                self.queue_tree.selection_set(iid)
+                self.queue_tree.focus(iid)
+                self.queue_tree.see(iid)
+        finally:
+            self._programmatic_select = False
         entry = self.entries_by_id.get(entry_id)
         if entry:
             self._render_inspector(entry)
@@ -4250,6 +4285,12 @@ class PoE2CompanionApp:
         if entry:
             self._render_inspector(entry)
             self._render_hud(entry)
+            if (
+                not self._programmatic_select
+                and len(sel) == 1
+                and self.config.auto_copy_item_name
+            ):
+                self._copy_selected_name()
         self._refresh_selection_ui()
 
     def _render_inspector(self, entry: QueueEntry) -> None:
@@ -4443,6 +4484,18 @@ class PoE2CompanionApp:
             f"Adjusted to {entry.estimate.display_price} — copied '{text}' to clipboard"
         )
 
+    def _copy_selected_name(self) -> None:
+        entry = self._current_entry()
+        if not entry:
+            return
+        name = entry.item.stash_search_name
+        if not name:
+            return
+        self._write_clipboard(name)
+        self._set_status(
+            f"Copied name '{name}' — paste into PoE 2 stash/inventory search (Ctrl+F)"
+        )
+
     def _copy_selected_price(self, mode: str = "number") -> None:
         entry = self._current_entry()
         if not entry or not entry.estimate:
@@ -4476,7 +4529,14 @@ class PoE2CompanionApp:
         prefix = f"Marked {len(selected)} items done ✓" if len(selected) > 1 else "Done ✓"
         if next_entry:
             self._select_entry(next_entry.entry_id)
-            if next_entry.estimate:
+            if self.config.auto_copy_item_name:
+                name = next_entry.item.stash_search_name
+                self._write_clipboard(name)
+                price_hint = f" ({next_entry.estimate.display_price})" if next_entry.estimate else ""
+                self._set_status(
+                    f"{prefix} Next: {next_entry.item.display_name}{price_hint} — copied name '{name}' for Ctrl+F search"
+                )
+            elif next_entry.estimate:
                 text = (
                     next_entry.estimate.paste_note
                     if self.config.copy_format == "note"

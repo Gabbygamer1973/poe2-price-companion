@@ -102,6 +102,7 @@ class AppConfig:
     full_width: int = 1140
     full_height: int = 670
     watch_clipboard: bool = True
+    auto_copy_item_name: bool = True  # Copy item name on queue select / Next for Ctrl+F stash search
     auto_copy_price: bool = False
     copy_format: str = "number"  # number | note
     auto_sync_rates: bool = True

@@ -32,8 +32,8 @@ Welcome to **PoE 2 Price Companion**, a fast, lightweight, **ToS-compliant** nat
    - Hover over any item in your stash or inventory and press **`Ctrl+C`** (or **`Ctrl+Alt+C`** for advanced modifier info).
    - The app automatically detects the copied item, queries the official `poe2trade` API, filters price-fixers and outliers, and displays a suggested listing price.
 4. **List Your Items Quickly**:
-   - Click **`Copy Price`** (or **`Done ✓ & Copy Next`** to mark the item done and automatically copy the next item's price).
-   - Click the price box in your Merchant / Premium stash tab and press **`Ctrl+V`**.
+   - Click any item in the queue (or click **`Done ✓ & Copy Next`**) to automatically copy its **item name** to your clipboard — press **`Ctrl+F` → `Ctrl+V`** in PoE 2 to highlight it instantly in your stash or inventory.
+   - Click **`Copy Price`** (or double-click the queue row) and paste (**`Ctrl+V`**) into your Merchant / Premium stash tab price box.
 
 > **Tip:** You can batch-scan 10–20 items from a dump tab by pressing `Ctrl+C` across each item in sequence. The app queues and paces lookups automatically without tripping GGG rate limits.
 
@@ -159,6 +159,7 @@ You don't have to hunt for cookies manually — the app includes a built-in guid
 | **Priority mods (comma)** | Custom keywords always prioritized when picking Rare search mods | *(empty)* |
 | **Auto-sync live rates** | Fetches live league Divine, Chaos, and Annulment rates automatically | `On` |
 | **GOOD / BIG HIT thresholds** | Exalted-value cutoffs for tier badges and optional audio chime | `15 ex` / `90 ex` |
+| **Auto-copy item name on select / Next** | Copies the clean item name when selecting a row or advancing via Done & Next (for `Ctrl+F` stash search) | `On` |
 | **Auto-copy suggested price** | Automatically copies the price to clipboard as soon as a lookup finishes | `Off` |
 | **Auto-copy format** | `number` (e.g. `45` for Merchant tabs) or `note` (`~price 45 chaos`) | `number` |
 | **Stale listing alert (hrs)** | Age threshold before My Listings flags an item as Stale | `24 hrs` |
