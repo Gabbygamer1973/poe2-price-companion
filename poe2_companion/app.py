@@ -50,6 +50,13 @@ from .pricing import (
     get_value_tier,
     nudge_estimate,
 )
+from .rate_history import (
+    PAIR_OPTIONS,
+    RatePoint,
+    compute_rate_stats,
+    load_league_history,
+    record_rate_snapshot,
+)
 from .storage import (
     diff_and_save_listings_snapshot,
     load_listings_snapshot,
@@ -1666,6 +1673,524 @@ class ItemInspectDialog(tk.Toplevel):
             ).pack(pady=2)
 
 
+class RateHistoryDialog(tk.Toplevel):
+    """Interactive dark currency exchange rate history graph (bars + trend line) and quick converter."""
+
+    def __init__(self, parent: "PoE2CompanionApp") -> None:
+        super().__init__(parent.root)
+        self.parent_app = parent
+        self._pair_key: str = "divine_ex"
+        self._timeframe: str = "7d"
+        self._plot_points: List[Tuple[float, float, RatePoint]] = []
+        self._hover_idx: Optional[int] = None
+        self._syncing: bool = False
+
+        league = parent.config.league or "Standard"
+        self.title(f"Currency Exchange History — {league}")
+        self.configure(bg=COLORS["bg"])
+        self.resizable(True, True)
+        self.minsize(640, 480)
+        self.transient(parent.root)
+        self.attributes("-topmost", True)
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+        outer = tk.Frame(self, bg=COLORS["bg"], padx=16, pady=14)
+        outer.pack(fill="both", expand=True)
+
+        # Header row: Pair pills + Timeframe pills + Sync button
+        hdr = tk.Frame(outer, bg=COLORS["bg"])
+        hdr.pack(fill="x", pady=(0, 10))
+
+        self._pair_btns: Dict[str, tk.Button] = {}
+        for key, label, _unit in PAIR_OPTIONS:
+            btn = make_button(
+                hdr,
+                label,
+                lambda k=key: self._select_pair(k),
+                variant="primary" if key == self._pair_key else "secondary",
+                size="sm",
+            )
+            btn.pack(side="left", padx=(0, 5))
+            self._pair_btns[key] = btn
+
+        self._sync_btn = make_button(
+            hdr,
+            "↻ Sync Now",
+            self._sync_now,
+            variant="accent_text",
+            size="sm",
+        )
+        self._sync_btn.pack(side="right", padx=(8, 0))
+
+        self._tf_btns: Dict[str, tk.Button] = {}
+        for tf in ("All", "30d", "7d", "24h"):
+            btn = make_button(
+                hdr,
+                tf,
+                lambda t=tf: self._select_timeframe(t),
+                variant="primary" if tf == self._timeframe else "ghost",
+                size="sm",
+            )
+            btn.pack(side="right", padx=(0, 4))
+            self._tf_btns[tf] = btn
+
+        # KPI summary cards
+        kpi_row = tk.Frame(outer, bg=COLORS["bg"])
+        kpi_row.pack(fill="x", pady=(0, 10))
+        for col_i in range(4):
+            kpi_row.columnconfigure(col_i, weight=1, uniform="kpi")
+
+        def _make_kpi(col: int, title: str) -> tk.Label:
+            card = tk.Frame(
+                kpi_row,
+                bg=COLORS["panel"],
+                padx=10,
+                pady=8,
+                highlightthickness=1,
+                highlightbackground=COLORS["border"],
+            )
+            card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 4, 0 if col == 3 else 4))
+            tk.Label(
+                card,
+                text=title,
+                bg=COLORS["panel"],
+                fg=COLORS["muted"],
+                font=("Segoe UI Semibold", 7),
+                anchor="w",
+            ).pack(fill="x")
+            val_lbl = tk.Label(
+                card,
+                text="—",
+                bg=COLORS["panel"],
+                fg=COLORS["gold_bright"],
+                font=("Segoe UI Semibold", 12),
+                anchor="w",
+            )
+            val_lbl.pack(fill="x", pady=(2, 0))
+            return val_lbl
+
+        self._kpi_current = _make_kpi(0, "CURRENT RATE")
+        self._kpi_change = _make_kpi(1, "PERIOD CHANGE")
+        self._kpi_range = _make_kpi(2, "LOW / HIGH")
+        self._kpi_avg = _make_kpi(3, "AVERAGE")
+
+        # Hover readout line
+        self._hover_lbl = tk.Label(
+            outer,
+            text="Hover over the chart to inspect exact timestamps & rates",
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+        self._hover_lbl.pack(fill="x", pady=(0, 4))
+
+        # Vector Chart Canvas
+        chart_shell = tk.Frame(
+            outer,
+            bg=COLORS["panel"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border_bright"],
+        )
+        chart_shell.pack(fill="both", expand=True)
+
+        self._canvas = tk.Canvas(
+            chart_shell,
+            bg=COLORS["panel"],
+            height=230,
+            highlightthickness=0,
+        )
+        self._canvas.pack(fill="both", expand=True, padx=4, pady=4)
+        self._canvas.bind("<Configure>", lambda _e: self._redraw())
+        self._canvas.bind("<Motion>", self._on_mouse_move)
+        self._canvas.bind("<Leave>", self._on_mouse_leave)
+
+        # Quick Currency Converter Bar
+        conv_shell = tk.Frame(
+            outer,
+            bg=COLORS["panel"],
+            padx=12,
+            pady=9,
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+        )
+        conv_shell.pack(fill="x", pady=(10, 0))
+
+        tk.Label(
+            conv_shell,
+            text="CONVERTER",
+            bg=COLORS["panel"],
+            fg=COLORS["gold"],
+            font=("Segoe UI Semibold", 8),
+        ).pack(side="left", padx=(0, 8))
+
+        self._conv_amt_var = tk.StringVar(value="1")
+        conv_entry = tk.Entry(
+            conv_shell,
+            textvariable=self._conv_amt_var,
+            bg=COLORS["card"],
+            fg=COLORS["text"],
+            insertbackground=COLORS["text"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=COLORS["border_bright"],
+            highlightcolor=COLORS["gold"],
+            font=("Segoe UI Semibold", 9),
+            width=8,
+        )
+        conv_entry.pack(side="left", padx=(0, 6))
+        self._conv_amt_var.trace_add("write", lambda *_args: self._update_converter())
+
+        self._conv_cur_var = tk.StringVar(value="Divine")
+        conv_combo = ttk.Combobox(
+            conv_shell,
+            textvariable=self._conv_cur_var,
+            values=["Divine", "Chaos", "Exalted", "Annul"],
+            state="readonly",
+            width=9,
+        )
+        conv_combo.pack(side="left", padx=(0, 10))
+        conv_combo.bind("<<ComboboxSelected>>", lambda _e: self._update_converter())
+
+        self._conv_out_lbl = tk.Label(
+            conv_shell,
+            text="",
+            bg=COLORS["panel"],
+            fg=COLORS["accent"],
+            font=("Segoe UI Semibold", 9),
+            anchor="w",
+        )
+        self._conv_out_lbl.pack(side="left", fill="x", expand=True)
+
+        make_button(conv_shell, "Close", self.destroy, variant="secondary", size="sm").pack(
+            side="right", padx=(8, 0)
+        )
+
+        self._update_converter()
+        self.update_idletasks()
+        if sys.platform == "win32":
+            apply_windows_dark_chrome(
+                self.winfo_id(), caption_hex=COLORS["bg"], border_hex=COLORS["border_bright"]
+            )
+        self._center_near_parent()
+        self._bring_above_parent()
+        self._redraw()
+
+    def _center_near_parent(self) -> None:
+        self.update_idletasks()
+        w = max(self.winfo_reqwidth(), 720)
+        h = max(self.winfo_reqheight(), 500)
+        area = None
+        if sys.platform == "win32":
+            try:
+                area = get_monitor_work_area(self.parent_app.root.winfo_id())
+            except Exception:
+                area = None
+        try:
+            px = self.parent_app.root.winfo_rootx()
+            py = self.parent_app.root.winfo_rooty()
+            pw = self.parent_app.root.winfo_width()
+            ph = self.parent_app.root.winfo_height()
+            x = px + (pw - w) // 2
+            y = py + (ph - h) // 2
+        except tk.TclError:
+            x, y = 80, 80
+        if area:
+            left, top, right, bottom = area
+            x = max(left + 12, min(x, right - w - 12))
+            y = max(top + 12, min(y, bottom - h - 12))
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.update_idletasks()
+
+    def _bring_above_parent(self) -> None:
+        self.attributes("-topmost", True)
+        if sys.platform == "win32":
+            try:
+                set_window_topmost(self.winfo_id(), True)
+            except Exception:
+                pass
+        self.lift()
+        self.focus_force()
+
+    def _style_pill(self, btn: tk.Button, active: bool) -> None:
+        if active:
+            bg, hbg, fg, border = COLORS["gold"], COLORS["gold_hover"], "#0d1016", COLORS["gold"]
+        else:
+            bg, hbg, fg, border = COLORS["card"], COLORS["card_hover"], COLORS["text"], COLORS["border_bright"]
+        btn._normal_bg = bg  # type: ignore[attr-defined]
+        btn._hover_bg = hbg  # type: ignore[attr-defined]
+        btn.configure(bg=bg, activebackground=hbg, fg=fg, highlightbackground=border)
+
+    def _select_pair(self, pair_key: str) -> None:
+        self._pair_key = pair_key
+        self._hover_idx = None
+        for k, b in self._pair_btns.items():
+            self._style_pill(b, k == pair_key)
+        self._redraw()
+
+    def _select_timeframe(self, tf: str) -> None:
+        self._timeframe = tf
+        self._hover_idx = None
+        for t, b in self._tf_btns.items():
+            self._style_pill(b, t == tf)
+        self._redraw()
+
+    def _sync_now(self) -> None:
+        if self._syncing:
+            return
+        self._syncing = True
+        self._sync_btn.configure(state="disabled", text="Syncing...")
+        self.parent_app._sync_currency_rates_async(
+            manual=True,
+            force=True,
+            on_done=lambda: self.after(0, self._on_sync_finished),
+        )
+
+    def _on_sync_finished(self) -> None:
+        if not self.winfo_exists():
+            return
+        self._syncing = False
+        self._sync_btn.configure(state="normal", text="↻ Sync Now")
+        self._update_converter()
+        self._redraw()
+
+    def _unit_label(self) -> str:
+        for key, _lbl, unit in PAIR_OPTIONS:
+            if key == self._pair_key:
+                return unit
+        return "ex"
+
+    @staticmethod
+    def _fmt_num(val: float) -> str:
+        if val >= 100:
+            return f"{round(val):,}"
+        if abs(val - round(val)) < 0.05:
+            return f"{int(round(val))}"
+        return f"{val:.1f}"
+
+    def _update_converter(self) -> None:
+        try:
+            amt = float(self._conv_amt_var.get().strip())
+        except ValueError:
+            self._conv_out_lbl.configure(text="Enter a number to convert")
+            return
+        if amt <= 0:
+            self._conv_out_lbl.configure(text="")
+            return
+        rates = self.parent_app.config.currency_rates
+        key_map = {"Divine": "divine", "Chaos": "chaos", "Exalted": "exalted", "Annul": "annul"}
+        src_key = key_map.get(self._conv_cur_var.get(), "divine")
+        src_rate = float(rates.get(src_key, 1.0) or 1.0)
+        ex_total = amt * src_rate
+
+        parts: List[str] = []
+        for lbl, key, short in (
+            ("Divine", "divine", "div"),
+            ("Chaos", "chaos", "chaos"),
+            ("Exalted", "exalted", "ex"),
+            ("Annul", "annul", "annul"),
+        ):
+            if key == src_key:
+                continue
+            r = float(rates.get(key, 0.0) or 0.0)
+            if r <= 0:
+                continue
+            v = ex_total / r
+            if key == "divine" and v < 10:
+                vs = f"{v:.2f}".rstrip("0").rstrip(".")
+            else:
+                vs = f"{int(round(v)):,}" if v >= 1 else f"{v:.2f}".rstrip("0").rstrip(".")
+            parts.append(f"{vs} {short}")
+        self._conv_out_lbl.configure(text="=  " + "   ·   ".join(parts))
+
+    def _redraw(self) -> None:
+        c = self._canvas
+        c.delete("all")
+        w = max(200, c.winfo_width())
+        h = max(160, c.winfo_height())
+
+        league = self.parent_app.config.league or "Standard"
+        rows = load_league_history(league)
+        stats = compute_rate_stats(
+            rows,
+            self._pair_key,
+            self._timeframe,
+            fallback_rates=self.parent_app.config.currency_rates,
+        )
+        unit = self._unit_label()
+        self._plot_points = []
+
+        # Populate KPI cards
+        if stats.current is not None:
+            self._kpi_current.configure(text=f"{self._fmt_num(stats.current)} {unit}")
+            if len(stats.points) >= 2:
+                sign = "+" if stats.delta >= 0 else ""
+                chg_fg = COLORS["green"] if stats.delta >= 0 else COLORS["red"]
+                self._kpi_change.configure(
+                    text=f"{sign}{self._fmt_num(stats.delta)} {unit} ({sign}{stats.delta_pct:.1f}%)",
+                    fg=chg_fg,
+                )
+            else:
+                self._kpi_change.configure(text="Baseline", fg=COLORS["muted"])
+            assert stats.min_val is not None and stats.max_val is not None and stats.avg_val is not None
+            self._kpi_range.configure(
+                text=f"{self._fmt_num(stats.min_val)} – {self._fmt_num(stats.max_val)} {unit}",
+                fg=COLORS["text"],
+            )
+            self._kpi_avg.configure(
+                text=f"{self._fmt_num(stats.avg_val)} {unit}",
+                fg=COLORS["accent"],
+            )
+        else:
+            self._kpi_current.configure(text="—")
+            self._kpi_change.configure(text="—", fg=COLORS["muted"])
+            self._kpi_range.configure(text="—", fg=COLORS["muted"])
+            self._kpi_avg.configure(text="—", fg=COLORS["muted"])
+            c.create_text(
+                w / 2,
+                h / 2,
+                text="No rate history recorded yet — click '↻ Sync Now' to fetch live league rates.",
+                fill=COLORS["muted"],
+                font=("Segoe UI", 9),
+            )
+            return
+
+        pad_l, pad_r, pad_t, pad_b = 58, 22, 18, 30
+        plot_w = max(60, w - pad_l - pad_r)
+        plot_h = max(60, h - pad_t - pad_b)
+
+        vals = [p.value for p in stats.points]
+        vmin, vmax = min(vals), max(vals)
+        if abs(vmax - vmin) < 1e-6:
+            margin = max(1.0, vmax * 0.12)
+            y_min, y_max = max(0.0, vmin - margin), vmax + margin
+        else:
+            pad_v = (vmax - vmin) * 0.15
+            y_min, y_max = max(0.0, vmin - pad_v), vmax + pad_v
+        y_span = max(1e-6, y_max - y_min)
+
+        # Horizontal gridlines & Y-axis labels
+        grid_steps = 4
+        for gi in range(grid_steps + 1):
+            frac = gi / grid_steps
+            gy = pad_t + plot_h * (1.0 - frac)
+            gval = y_min + y_span * frac
+            c.create_line(pad_l, gy, pad_l + plot_w, gy, fill="#1f2738", dash=(2, 4))
+            c.create_text(
+                pad_l - 8,
+                gy,
+                text=self._fmt_num(gval),
+                fill=COLORS["muted"],
+                font=("Segoe UI", 8),
+                anchor="e",
+            )
+
+        # X-axis baseline
+        base_y = pad_t + plot_h
+        c.create_line(pad_l, base_y, pad_l + plot_w, base_y, fill=COLORS["border_bright"])
+
+        n = len(stats.points)
+        coords: List[Tuple[float, float]] = []
+        if n == 1:
+            px = pad_l + plot_w * 0.5
+            py = pad_t + plot_h * (1.0 - (stats.points[0].value - y_min) / y_span)
+            coords.append((px, py))
+            self._plot_points.append((px, py, stats.points[0]))
+        else:
+            for idx, pt in enumerate(stats.points):
+                px = pad_l + (plot_w * idx / (n - 1))
+                py = pad_t + plot_h * (1.0 - (pt.value - y_min) / y_span)
+                coords.append((px, py))
+                self._plot_points.append((px, py, pt))
+
+        # Histogram bars behind the trend line
+        bar_w = max(4.0, min(28.0, (plot_w / max(n, 1)) * 0.58))
+        for idx, (px, py) in enumerate(coords):
+            is_hov = self._hover_idx == idx
+            bar_fill = "#2d3f63" if is_hov else "#1c263b"
+            bar_outline = COLORS["gold"] if is_hov else "#2a3854"
+            c.create_rectangle(
+                px - bar_w / 2,
+                py,
+                px + bar_w / 2,
+                base_y,
+                fill=bar_fill,
+                outline=bar_outline,
+                width=1,
+            )
+
+        # Trend line overlay
+        if n >= 2:
+            flat_line: List[float] = []
+            for px, py in coords:
+                flat_line.extend([px, py])
+            c.create_line(*flat_line, fill=COLORS["gold"], width=2, smooth=False)
+
+        # Data point markers
+        for idx, (px, py) in enumerate(coords):
+            is_hov = self._hover_idx == idx
+            r = 5 if is_hov else (3.5 if n <= 40 else 2)
+            fill_c = COLORS["gold_bright"] if is_hov else COLORS["gold"]
+            c.create_oval(px - r, py - r, px + r, py + r, fill=fill_c, outline=COLORS["panel"], width=1)
+
+        # Hover vertical crosshair
+        if self._hover_idx is not None and 0 <= self._hover_idx < len(self._plot_points):
+            hx, hy, hpt = self._plot_points[self._hover_idx]
+            c.create_line(hx, pad_t, hx, base_y, fill=COLORS["gold"], dash=(3, 3))
+            ts_str = hpt.timestamp.strftime("%b %d, %H:%M")
+            first_v = stats.points[0].value
+            pct_s = ""
+            if first_v > 0 and len(stats.points) >= 2:
+                d_pct = (hpt.value - first_v) / first_v * 100.0
+                pct_s = f"  ({'+' if d_pct >= 0 else ''}{d_pct:.1f}% vs period start)"
+            pair_lbl = next((lbl for k, lbl, _u in PAIR_OPTIONS if k == self._pair_key), self._pair_key)
+            self._hover_lbl.configure(
+                text=f"{ts_str}  ·  {pair_lbl}: {self._fmt_num(hpt.value)} {unit}{pct_s}",
+                fg=COLORS["gold_bright"],
+            )
+        elif n == 1:
+            self._hover_lbl.configure(
+                text="1 live snapshot recorded — auto-syncs hourly (or click '↻ Sync Now') to build your league trend.",
+                fg=COLORS["muted"],
+            )
+        else:
+            self._hover_lbl.configure(
+                text=f"{n} snapshots in {league} ({self._timeframe}) — hover over any bar to inspect.",
+                fg=COLORS["muted"],
+            )
+
+        # X-axis timestamps (first, middle, last)
+        label_indices = sorted({0, n // 2, n - 1})
+        for li in label_indices:
+            px, _py, pt = self._plot_points[li]
+            fmt = "%H:%M" if self._timeframe == "24h" else "%b %d %H:%M"
+            anc = "w" if li == 0 and n > 1 else ("e" if li == n - 1 and n > 1 else "center")
+            c.create_text(
+                px,
+                base_y + 14,
+                text=pt.timestamp.strftime(fmt),
+                fill=COLORS["muted"],
+                font=("Segoe UI", 8),
+                anchor=anc,
+            )
+
+    def _on_mouse_move(self, event: tk.Event) -> None:
+        if not self._plot_points:
+            return
+        best_i = min(
+            range(len(self._plot_points)),
+            key=lambda i: abs(self._plot_points[i][0] - event.x),
+        )
+        if best_i != self._hover_idx:
+            self._hover_idx = best_i
+            self._redraw()
+
+    def _on_mouse_leave(self, _event: tk.Event) -> None:
+        if self._hover_idx is not None:
+            self._hover_idx = None
+            self._redraw()
+
+
 class PoE2CompanionApp:
     """Main Tkinter application supporting Full Queue View and Compact HUD mode."""
 
@@ -1677,7 +2202,9 @@ class PoE2CompanionApp:
         self._available_update: Optional[UpdateInfo] = None
         self._checking_updates: bool = False
         self._update_check_after_id: Optional[str] = None
+        self._rate_sync_after_id: Optional[str] = None
         self._inspect_dialog: Optional[ItemInspectDialog] = None
+        self._rate_history_dialog: Optional[RateHistoryDialog] = None
         self._context_popup: Optional[tk.Toplevel] = None
         self._comps_by_iid: Dict[str, TradeListing] = {}
         self._comps_order: List[TradeListing] = []
@@ -1743,6 +2270,7 @@ class PoE2CompanionApp:
         self._poll_clipboard()
         self._keep_on_top_tick()
         self._schedule_periodic_update_check(initial=True)
+        self._schedule_periodic_rate_sync()
 
     def _setup_window(self) -> None:
         self.root.title(APP_NAME)
@@ -1990,8 +2518,16 @@ class PoE2CompanionApp:
             bg=COLORS["bg"],
             fg=COLORS["muted"],
             font=("Segoe UI", 8),
+            cursor="hand2",
         )
         self.rates_badge_lbl.pack(side="right", padx=(0, 8))
+        self.rates_badge_lbl.bind("<Button-1>", lambda _e: self._open_rate_history())
+        self.rates_badge_lbl.bind(
+            "<Enter>", lambda _e: self.rates_badge_lbl.configure(fg=COLORS["gold"])
+        )
+        self.rates_badge_lbl.bind(
+            "<Leave>", lambda _e: self.rates_badge_lbl.configure(fg=COLORS["muted"])
+        )
 
         self.update_btn = make_button(
             tab_bar,
@@ -2620,11 +3156,21 @@ class PoE2CompanionApp:
             if not inspect_open:
                 self._inspect_dialog = None
 
+        rates_open = False
+        if self._rate_history_dialog is not None:
+            try:
+                rates_open = bool(self._rate_history_dialog.winfo_exists())
+            except tk.TclError:
+                self._rate_history_dialog = None
+            if not rates_open:
+                self._rate_history_dialog = None
+
         if (
             should_pin
             and not self._modal_open
             and not popup_open
             and not inspect_open
+            and not rates_open
             and self.root.state() != "iconic"
         ):
             self._enforce_win32_topmost(True)
@@ -2882,6 +3428,12 @@ class PoE2CompanionApp:
             except tk.TclError:
                 pass
             self._update_check_after_id = None
+        if self._rate_sync_after_id is not None:
+            try:
+                self.root.after_cancel(self._rate_sync_after_id)
+            except tk.TclError:
+                pass
+            self._rate_sync_after_id = None
 
         if not self.config.auto_check_updates:
             return
@@ -3135,8 +3687,39 @@ class PoE2CompanionApp:
             self.config.save()
         self.league_var.set(self.config.league)
         self._set_status(f"Connected to poe2trade — active league: {self.config.league}")
+        if not load_league_history(self.config.league):
+            record_rate_snapshot(self.config.league, self.config.currency_rates)
         if self.config.auto_sync_rates:
             self._sync_currency_rates_async(manual=False)
+
+    def _open_rate_history(self) -> None:
+        if self._rate_history_dialog is not None:
+            try:
+                if self._rate_history_dialog.winfo_exists():
+                    self._rate_history_dialog._bring_above_parent()
+                    return
+            except tk.TclError:
+                pass
+            self._rate_history_dialog = None
+        self._rate_history_dialog = RateHistoryDialog(self)
+
+    def _schedule_periodic_rate_sync(self) -> None:
+        """Quietly re-sync live league currency rates every 60 minutes to build trend history."""
+        if self._rate_sync_after_id is not None:
+            try:
+                self.root.after_cancel(self._rate_sync_after_id)
+            except tk.TclError:
+                pass
+            self._rate_sync_after_id = None
+        if not self.config.auto_sync_rates:
+            return
+        self._rate_sync_after_id = self.root.after(60 * 60 * 1000, self._periodic_rate_sync_tick)
+
+    def _periodic_rate_sync_tick(self) -> None:
+        self._rate_sync_after_id = None
+        if self.config.auto_sync_rates:
+            self._sync_currency_rates_async(manual=False, force=True)
+            self._schedule_periodic_rate_sync()
 
     def _refresh_rates_badge(self) -> None:
         if not hasattr(self, "rates_badge_lbl"):
@@ -3146,14 +3729,18 @@ class PoE2CompanionApp:
         div_s = int(div_r) if float(div_r).is_integer() else round(div_r, 1)
         ch_s = int(ch_r) if float(ch_r).is_integer() else round(ch_r, 1)
         suffix = f" · synced {self.config.rates_updated_at[11:]}" if len(self.config.rates_updated_at) >= 16 else ""
-        self.rates_badge_lbl.configure(text=f"1 div = {div_s} ex  ·  1 chaos = {ch_s} ex{suffix}")
+        self.rates_badge_lbl.configure(text=f"📈 1 div = {div_s} ex  ·  1 chaos = {ch_s} ex{suffix}")
 
-    def _sync_currency_rates_async(self, manual: bool = False, force: bool = False) -> None:
+    def _sync_currency_rates_async(
+        self, manual: bool = False, force: bool = False, on_done=None
+    ) -> None:
         # Skip automatic startup sync if already synced within the last 2 hours
         if not manual and not force and self.config.rates_updated_at:
             try:
                 last_dt = datetime.strptime(self.config.rates_updated_at, "%Y-%m-%d %H:%M")
                 if (datetime.now() - last_dt).total_seconds() < 7200:
+                    if callable(on_done):
+                        on_done()
                     return
             except ValueError:
                 pass
@@ -3163,21 +3750,33 @@ class PoE2CompanionApp:
                 updated = self.client.fetch_live_currency_rates(
                     status_cb=lambda msg: self.root.after(0, self._set_status, msg)
                 )
-                self.root.after(0, self._on_rates_synced, updated, manual)
+                self.root.after(0, self._on_rates_synced, updated, manual, on_done)
             except TradeAPIError as exc:
                 if manual:
                     self.root.after(0, self._set_status, f"Rate sync failed: {exc}")
+                if callable(on_done):
+                    self.root.after(0, on_done)
 
         threading.Thread(target=_task, daemon=True).start()
 
-    def _on_rates_synced(self, updated: Dict[str, float], manual: bool) -> None:
+    def _on_rates_synced(self, updated: Dict[str, float], manual: bool, on_done=None) -> None:
         self._refresh_rates_badge()
         if updated:
+            record_rate_snapshot(self.config.league, self.config.currency_rates)
             self.recalculate_all_estimates(quiet=not manual)
             parts = [f"1 {k} = {v:g} ex" for k, v in updated.items()]
             self._set_status("Synced live league rates: " + ", ".join(parts))
+            if self._rate_history_dialog is not None:
+                try:
+                    if self._rate_history_dialog.winfo_exists():
+                        self._rate_history_dialog._update_converter()
+                        self._rate_history_dialog._redraw()
+                except tk.TclError:
+                    pass
         elif manual:
             self._set_status("Could not read live Divine/Chaos rates right now.")
+        if callable(on_done):
+            on_done()
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -4678,6 +5277,8 @@ class PoE2CompanionApp:
             self.my_account_var.set(self.config.account_name)
         self._refresh_rates_badge()
         self._schedule_periodic_update_check(initial=False)
+        self._schedule_periodic_rate_sync()
+        record_rate_snapshot(self.config.league, self.config.currency_rates)
         self.recalculate_all_estimates(quiet=False)
 
     def recalculate_all_estimates(self, quiet: bool = False) -> None:
@@ -4777,6 +5378,12 @@ class PoE2CompanionApp:
             except tk.TclError:
                 pass
             self._update_check_after_id = None
+        if self._rate_sync_after_id is not None:
+            try:
+                self.root.after_cancel(self._rate_sync_after_id)
+            except tk.TclError:
+                pass
+            self._rate_sync_after_id = None
         self._capture_full_window_size()
         self._stop_event.set()
         self._save_queue()

@@ -56,6 +56,7 @@ CONFIG_PATH = DATA_DIR / "config.json"
 CACHE_DIR = DATA_DIR / "cache"
 QUEUE_STATE_PATH = DATA_DIR / "queue_state.json"
 LISTINGS_SNAPSHOT_PATH = DATA_DIR / "my_listings_snapshot.json"
+RATE_HISTORY_PATH = DATA_DIR / "rate_history.json"
 
 DEFAULT_CURRENCY_RATES_IN_EXALTED: Dict[str, float] = {
     "exalted": 1.0,

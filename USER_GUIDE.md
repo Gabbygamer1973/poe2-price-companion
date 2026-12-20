@@ -118,6 +118,13 @@ Because PoE 2 Merchant / buyout tabs require **whole-number** currency amounts, 
 - Equivalent values in the other currencies are displayed right underneath the price (e.g., `≈ 1.8 div · 450 ex`).
 - Prefer fractional Divines? Uncheck **`Whole-number listing prices`** in **Settings**.
 
+### Currency Exchange History Graph & Quick Converter
+Click the **`📈 1 div = ... · 1 chaos = ...`** live rates badge in the tab bar to open the **Currency Exchange History** window:
+- **Interactive Histogram & Trend Line**: Switch between **`Divine → Ex`**, **`Chaos → Ex`**, **`Divine → Chaos`**, and **`Annul → Ex`** across **`24h`**, **`7d`**, **`30d`**, or **`All`** timeframes.
+- **Hover Crosshair & Stats**: Hover over any bar/point to inspect the exact timestamp, rate, and `%` change vs. period start, alongside Current, Period Change, Low/High, and Average cards.
+- **Automatic Hourly Tracking**: History is stored per league (`rate_history.json`) and automatically records a fresh snapshot every hour while the app is open (or whenever you click **`↻ Sync Now`**).
+- **Live Quick Converter**: Type any amount in the bottom converter bar (e.g. `1.8 Divine`) to instantly see exact conversions across Divine, Chaos, Exalted, and Annulment Orbs.
+
 ### Quick Price Nudges
 Right inside the Inspector, use **`-10%`**, **`-1`**, **`+1`**, **`+10%`**, or **`⇄ ex/ch/div`** to tweak the suggested price — each click immediately copies the adjusted price to your clipboard.
 
