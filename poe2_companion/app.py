@@ -1198,6 +1198,17 @@ class ItemInspectDialog(tk.Toplevel):
                 self.winfo_id(), caption_hex=COLORS["bg"], border_hex=COLORS["border_bright"]
             )
         self._center_near_parent()
+        self._bring_above_parent()
+
+    def _bring_above_parent(self) -> None:
+        self.attributes("-topmost", True)
+        if sys.platform == "win32":
+            try:
+                set_window_topmost(self.winfo_id(), True)
+            except Exception:
+                pass
+        self.lift()
+        self.focus_force()
 
     def _center_near_parent(self) -> None:
         self.update_idletasks()
@@ -1224,6 +1235,7 @@ class ItemInspectDialog(tk.Toplevel):
         self.mode = new_mode
         self._rebuild()
         self._center_near_parent()
+        self._bring_above_parent()
 
     def _build_your_card(self) -> Optional[ItemCardData]:
         if not self.your_entry:
@@ -1638,6 +1650,7 @@ class PoE2CompanionApp:
         self._checking_updates: bool = False
         self._update_check_after_id: Optional[str] = None
         self._inspect_dialog: Optional[ItemInspectDialog] = None
+        self._context_popup: Optional[tk.Toplevel] = None
         self._comps_by_iid: Dict[str, TradeListing] = {}
         self._comps_order: List[TradeListing] = []
 
@@ -2535,10 +2548,27 @@ class PoE2CompanionApp:
             pass
 
     def _keep_on_top_tick(self) -> None:
-        """Re-assert topmost Z-order over Windowed Fullscreen games without activating."""
+        """Re-assert topmost Z-order over Windowed Fullscreen games without burying popups/dialogs."""
         should_pin = self.config.compact_mode or self.config.always_on_top
-        if should_pin and not self._modal_open and self.root.state() != "iconic":
+        popup_open = False
+        if self._context_popup is not None:
+            try:
+                popup_open = bool(self._context_popup.winfo_exists())
+            except tk.TclError:
+                self._context_popup = None
+
+        if should_pin and not self._modal_open and not popup_open and self.root.state() != "iconic":
             self._enforce_win32_topmost(True)
+            if self._inspect_dialog is not None:
+                try:
+                    if self._inspect_dialog.winfo_exists():
+                        if sys.platform == "win32":
+                            set_window_topmost(self._inspect_dialog.winfo_id(), True)
+                        self._inspect_dialog.lift()
+                    else:
+                        self._inspect_dialog = None
+                except tk.TclError:
+                    self._inspect_dialog = None
         self.root.after(750, self._keep_on_top_tick)
 
     def _snap_upper_right_geometry(self, width: int, height: int, margin: int = 16) -> str:
@@ -3777,19 +3807,109 @@ class PoE2CompanionApp:
                 tags=("odd_row" if r_idx % 2 else "even_row",),
             )
 
-    def _make_context_menu(self) -> tk.Menu:
-        return tk.Menu(
-            self.root,
-            tearoff=0,
-            bg=COLORS["card"],
-            fg=COLORS["text"],
-            activebackground="#273552",
-            activeforeground=COLORS["gold_bright"],
-            disabledforeground=COLORS["muted"],
-            relief="flat",
-            bd=1,
-            font=("Segoe UI", 9),
-        )
+    def _close_context_popup(self) -> None:
+        if self._context_popup is not None:
+            try:
+                if self._context_popup.winfo_exists():
+                    self._context_popup.destroy()
+            except tk.TclError:
+                pass
+            self._context_popup = None
+
+    def _show_context_popup(
+        self,
+        x_root: int,
+        y_root: int,
+        items: List[Optional[Tuple[str, object, bool]]],
+    ) -> None:
+        """Display a dark borderless topmost context menu that never falls behind Pin Top."""
+        self._close_context_popup()
+
+        popup = tk.Toplevel(self.root)
+        self._context_popup = popup
+        popup.overrideredirect(True)
+        popup.configure(bg=COLORS["border_bright"])
+        popup.transient(self.root)
+        popup.attributes("-topmost", True)
+
+        inner = tk.Frame(popup, bg=COLORS["card"], padx=4, pady=4)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        def _invoke(cmd) -> None:
+            self._close_context_popup()
+            if callable(cmd):
+                cmd()
+
+        for entry in items:
+            if entry is None:
+                tk.Frame(inner, bg=COLORS["border"], height=1).pack(fill="x", padx=6, pady=4)
+                continue
+            label, cmd, enabled = entry
+            if enabled:
+                btn = tk.Label(
+                    inner,
+                    text=label,
+                    bg=COLORS["card"],
+                    fg=COLORS["text"],
+                    font=("Segoe UI", 9),
+                    anchor="w",
+                    padx=12,
+                    pady=5,
+                    cursor="hand2",
+                )
+                btn.pack(fill="x")
+                btn.bind(
+                    "<Enter>",
+                    lambda _e, b=btn: b.configure(bg="#273552", fg=COLORS["gold_bright"]),
+                )
+                btn.bind(
+                    "<Leave>",
+                    lambda _e, b=btn: b.configure(bg=COLORS["card"], fg=COLORS["text"]),
+                )
+                btn.bind("<Button-1>", lambda _e, c=cmd: _invoke(c))
+            else:
+                lbl = tk.Label(
+                    inner,
+                    text=label,
+                    bg=COLORS["card"],
+                    fg=COLORS["muted"],
+                    font=("Segoe UI", 9),
+                    anchor="w",
+                    padx=12,
+                    pady=5,
+                )
+                lbl.pack(fill="x")
+
+        popup.update_idletasks()
+        pw = popup.winfo_reqwidth()
+        ph = popup.winfo_reqheight()
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        px = min(x_root, max(4, sw - pw - 8))
+        py = min(y_root, max(4, sh - ph - 8))
+        popup.geometry(f"+{px}+{py}")
+
+        if sys.platform == "win32":
+            try:
+                set_window_topmost(popup.winfo_id(), True)
+            except Exception:
+                pass
+        popup.lift()
+        popup.focus_force()
+        popup.bind("<Escape>", lambda _e: self._close_context_popup())
+
+        def _arm_focus_out() -> None:
+            if self._context_popup is popup:
+                try:
+                    if popup.winfo_exists():
+                        popup.bind(
+                            "<FocusOut>",
+                            lambda e: self._close_context_popup() if e.widget is popup else None,
+                        )
+                except tk.TclError:
+                    pass
+
+        self.root.after(80, _arm_focus_out)
 
     def _open_item_inspect_dialog(
         self,
@@ -3799,6 +3919,7 @@ class PoE2CompanionApp:
         comp_index: int = 0,
         mode: str = "single_yours",
     ) -> None:
+        self._close_context_popup()
         if self._inspect_dialog is not None:
             try:
                 if self._inspect_dialog.winfo_exists():
@@ -3832,38 +3953,40 @@ class PoE2CompanionApp:
         comps = list(self._comps_order) if self._comps_order else (
             list(entry.search_result.listings) if entry.search_result else []
         )
-        menu = self._make_context_menu()
-        menu.add_command(
-            label="Inspect Item",
-            command=lambda e=entry, c=comps: self._open_item_inspect_dialog(
-                your_entry=e, comparables=c, comp_index=0, mode="single_yours"
-            ),
+        self._show_context_popup(
+            event.x_root,
+            event.y_root,
+            [
+                (
+                    "Inspect Item",
+                    lambda e=entry, c=comps: self._open_item_inspect_dialog(
+                        your_entry=e, comparables=c, comp_index=0, mode="single_yours"
+                    ),
+                    True,
+                ),
+                (
+                    "Compare Side-by-Side with Top Comparable",
+                    lambda e=entry, c=comps: self._open_item_inspect_dialog(
+                        your_entry=e, comparables=c, comp_index=0, mode="compare"
+                    ),
+                    bool(comps),
+                ),
+                None,
+                (
+                    "Copy Suggested Price",
+                    lambda: self._copy_selected_price("number"),
+                    entry.estimate is not None,
+                ),
+                ("Re-check Price", self._recheck_selected, True),
+                (
+                    "Open on poe2trade ↗",
+                    self._open_selected_trade_url,
+                    bool(entry.search_result and entry.search_result.trade_url),
+                ),
+                None,
+                ("Remove from Queue", self._remove_selected, True),
+            ],
         )
-        menu.add_command(
-            label="Compare Side-by-Side with Top Comparable",
-            state="normal" if comps else "disabled",
-            command=lambda e=entry, c=comps: self._open_item_inspect_dialog(
-                your_entry=e, comparables=c, comp_index=0, mode="compare"
-            ),
-        )
-        menu.add_separator()
-        menu.add_command(
-            label="Copy Suggested Price",
-            state="normal" if entry.estimate else "disabled",
-            command=lambda: self._copy_selected_price("number"),
-        )
-        menu.add_command(label="Re-check Price", command=self._recheck_selected)
-        menu.add_command(
-            label="Open on poe2trade ↗",
-            state="normal" if (entry.search_result and entry.search_result.trade_url) else "disabled",
-            command=self._open_selected_trade_url,
-        )
-        menu.add_separator()
-        menu.add_command(label="Remove from Queue", command=self._remove_selected)
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
 
     def _on_comps_double_click(self, event: tk.Event) -> None:
         row_id = self.comps_tree.identify_row(event.y)
@@ -3893,29 +4016,32 @@ class PoE2CompanionApp:
         listing = self._comps_by_iid[row_id]
         idx = self._comps_order.index(listing) if listing in self._comps_order else 0
 
-        menu = self._make_context_menu()
-        menu.add_command(
-            label="Compare Side-by-Side with Your Item",
-            command=lambda e=entry, c=list(self._comps_order), i=idx: self._open_item_inspect_dialog(
-                your_entry=e, comparables=c, comp_index=i, mode="compare"
-            ),
+        self._show_context_popup(
+            event.x_root,
+            event.y_root,
+            [
+                (
+                    "Compare Side-by-Side with Your Item",
+                    lambda e=entry, c=list(self._comps_order), i=idx: self._open_item_inspect_dialog(
+                        your_entry=e, comparables=c, comp_index=i, mode="compare"
+                    ),
+                    True,
+                ),
+                (
+                    "Inspect Comparable Item",
+                    lambda e=entry, c=list(self._comps_order), i=idx: self._open_item_inspect_dialog(
+                        your_entry=e, comparables=c, comp_index=i, mode="single_comp"
+                    ),
+                    True,
+                ),
+                None,
+                (
+                    "Open Search on poe2trade ↗",
+                    self._open_selected_trade_url,
+                    bool(entry.search_result and entry.search_result.trade_url),
+                ),
+            ],
         )
-        menu.add_command(
-            label="Inspect Comparable Item",
-            command=lambda e=entry, c=list(self._comps_order), i=idx: self._open_item_inspect_dialog(
-                your_entry=e, comparables=c, comp_index=i, mode="single_comp"
-            ),
-        )
-        menu.add_separator()
-        menu.add_command(
-            label="Open Search on poe2trade ↗",
-            state="normal" if (entry.search_result and entry.search_result.trade_url) else "disabled",
-            command=self._open_selected_trade_url,
-        )
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
 
     def _refresh_entry_ui(self, entry_id: int) -> None:
         entry = self.entries_by_id.get(entry_id)
