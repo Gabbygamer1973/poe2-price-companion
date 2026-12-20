@@ -22,6 +22,7 @@ SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
 GWL_STYLE = -16
 WS_MAXIMIZEBOX = 0x00010000
 MONITOR_DEFAULTTONEAREST = 2
@@ -326,6 +327,24 @@ def set_window_topmost(child_hwnd: int, enable: bool) -> None:
         0,
         0,
         SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+    )
+
+
+def position_popup_topmost(popup_hwnd: int, x: int, y: int) -> None:
+    """Move an overrideredirect popup's outer HWND directly to screen (x, y) above all topmost windows."""
+    if _user32 is None or not popup_hwnd:
+        return
+    hwnd = get_toplevel_hwnd(popup_hwnd)
+    if not hwnd:
+        return
+    _user32.SetWindowPos(
+        wintypes.HWND(hwnd),
+        wintypes.HWND(HWND_TOPMOST),
+        int(x),
+        int(y),
+        0,
+        0,
+        SWP_NOSIZE | SWP_SHOWWINDOW,
     )
 
 

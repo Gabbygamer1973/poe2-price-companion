@@ -25,6 +25,7 @@ from .clipboard_win import (
     get_sequence_number,
     get_toplevel_hwnd,
     move_window_upper_right,
+    position_popup_topmost,
     read_clipboard_text,
     release_single_instance_mutex,
     set_app_user_model_id,
@@ -1214,16 +1215,30 @@ class ItemInspectDialog(tk.Toplevel):
         self.update_idletasks()
         w = max(self.winfo_reqwidth(), 780 if self.mode == "compare" else 400)
         h = min(max(self.winfo_reqheight(), 360), 680)
+        area = None
+        if sys.platform == "win32":
+            try:
+                area = get_monitor_work_area(self.parent_app.root.winfo_id())
+            except Exception:
+                area = None
         try:
             px = self.parent_app.root.winfo_rootx()
             py = self.parent_app.root.winfo_rooty()
             pw = self.parent_app.root.winfo_width()
             ph = self.parent_app.root.winfo_height()
-            x = max(16, px + (pw - w) // 2)
-            y = max(16, py + (ph - h) // 2)
+            x = px + (pw - w) // 2
+            y = py + (ph - h) // 2
         except tk.TclError:
             x, y = 80, 80
+        if area:
+            left, top, right, bottom = area
+            x = max(left + 12, min(x, right - w - 12))
+            y = max(top + 12, min(y, bottom - h - 12))
+        else:
+            x = max(16, x)
+            y = max(16, y)
         self.geometry(f"{w}x{h}+{x}+{y}")
+        self.update_idletasks()
 
     def _step_comp(self, delta: int) -> None:
         if self.mode == "single_yours" or len(self.comparables) <= 1:
@@ -3827,9 +3842,9 @@ class PoE2CompanionApp:
 
         popup = tk.Toplevel(self.root)
         self._context_popup = popup
+        popup.withdraw()
         popup.overrideredirect(True)
         popup.configure(bg=COLORS["border_bright"])
-        popup.transient(self.root)
         popup.attributes("-topmost", True)
 
         inner = tk.Frame(popup, bg=COLORS["card"], padx=4, pady=4)
@@ -3883,15 +3898,28 @@ class PoE2CompanionApp:
         popup.update_idletasks()
         pw = popup.winfo_reqwidth()
         ph = popup.winfo_reqheight()
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        px = min(x_root, max(4, sw - pw - 8))
-        py = min(y_root, max(4, sh - ph - 8))
-        popup.geometry(f"+{px}+{py}")
+        area = None
+        if sys.platform == "win32":
+            try:
+                area = get_monitor_work_area(self.root.winfo_id())
+            except Exception:
+                area = None
+        if area:
+            left, top, right, bottom = area
+        else:
+            left, top = 0, 0
+            right = self.root.winfo_screenwidth()
+            bottom = self.root.winfo_screenheight()
+
+        px = max(left + 4, min(int(x_root), right - pw - 6))
+        py = max(top + 4, min(int(y_root), bottom - ph - 6))
+        popup.geometry(f"{pw}x{ph}+{px}+{py}")
+        popup.deiconify()
+        popup.update()
 
         if sys.platform == "win32":
             try:
-                set_window_topmost(popup.winfo_id(), True)
+                position_popup_topmost(popup.winfo_id(), px, py)
             except Exception:
                 pass
         popup.lift()
