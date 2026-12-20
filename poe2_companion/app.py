@@ -2572,18 +2572,23 @@ class PoE2CompanionApp:
             except tk.TclError:
                 self._context_popup = None
 
-        if should_pin and not self._modal_open and not popup_open and self.root.state() != "iconic":
+        inspect_open = False
+        if self._inspect_dialog is not None:
+            try:
+                inspect_open = bool(self._inspect_dialog.winfo_exists())
+            except tk.TclError:
+                self._inspect_dialog = None
+            if not inspect_open:
+                self._inspect_dialog = None
+
+        if (
+            should_pin
+            and not self._modal_open
+            and not popup_open
+            and not inspect_open
+            and self.root.state() != "iconic"
+        ):
             self._enforce_win32_topmost(True)
-            if self._inspect_dialog is not None:
-                try:
-                    if self._inspect_dialog.winfo_exists():
-                        if sys.platform == "win32":
-                            set_window_topmost(self._inspect_dialog.winfo_id(), True)
-                        self._inspect_dialog.lift()
-                    else:
-                        self._inspect_dialog = None
-                except tk.TclError:
-                    self._inspect_dialog = None
         self.root.after(750, self._keep_on_top_tick)
 
     def _snap_upper_right_geometry(self, width: int, height: int, margin: int = 16) -> str:
