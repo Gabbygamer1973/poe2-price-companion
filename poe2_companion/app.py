@@ -15,14 +15,19 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
+from . import APP_ID, APP_MUTEX_NAME, APP_NAME, __version__
 from .clipboard_win import (
+    acquire_single_instance_mutex,
     apply_windows_dark_chrome,
     disable_maximize_button,
+    focus_existing_window,
     get_monitor_work_area,
     get_sequence_number,
     get_toplevel_hwnd,
     move_window_upper_right,
     read_clipboard_text,
+    release_single_instance_mutex,
+    set_app_user_model_id,
     set_window_topmost,
     write_clipboard_text,
 )
@@ -47,6 +52,14 @@ from .trade_api import (
     TradeAPIError,
     TradeSearchResult,
     parsed_item_from_my_listing,
+)
+from .updater import (
+    UpdateError,
+    UpdateInfo,
+    apply_update,
+    check_for_update,
+    download_and_verify_update,
+    get_install_mode,
 )
 
 if sys.platform == "win32":
@@ -310,10 +323,22 @@ class SettingsDialog(tk.Toplevel):
                 ).grid(row=r, column=0, columnspan=2, sticky="w", pady=2)
                 state["row"] += 1
 
-            return section, field, check
+            def note(text: str) -> None:
+                r = state["row"]
+                tk.Label(
+                    frame,
+                    text=text,
+                    bg=COLORS["bg"],
+                    fg=COLORS["muted"],
+                    font=("Segoe UI", 8),
+                    justify="left",
+                ).grid(row=r, column=0, columnspan=2, sticky="w", pady=(4, 0))
+                state["row"] += 1
 
-        l_sec, l_fld, l_chk = make_builder(left_col)
-        r_sec, r_fld, r_chk = make_builder(right_col)
+            return section, field, check, note
+
+        l_sec, l_fld, l_chk, _l_note = make_builder(left_col)
+        r_sec, r_fld, r_chk, r_note = make_builder(right_col)
 
         # LEFT COLUMN: Pricing, Per-Category Search Rules & Rates
         l_sec("PRICING & SEARCH RULES")
@@ -401,24 +426,46 @@ class SettingsDialog(tk.Toplevel):
         self.poesessid_var = tk.StringVar(value=config.poesessid)
         r_fld("POESESSID Cookie:", self._entry(right_col, self.poesessid_var, show="*"))
 
-        tk.Label(
-            right_col,
-            text="POESESSID enables higher rate limits and auto-detects\nyour account for the My Listings tab.",
-            bg=COLORS["bg"],
-            fg=COLORS["muted"],
-            font=("Segoe UI", 8),
-            justify="left",
-        ).grid(row=14, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        r_note(
+            "POESESSID enables higher rate limits and auto-detects\nyour account for the My Listings tab."
+        )
+
+        r_sec("APPLICATION UPDATES")
+        self.auto_updates_var = tk.BooleanVar(value=config.auto_check_updates)
+        r_chk("Check for updates automatically on startup", self.auto_updates_var)
 
         # Footer Buttons
         tk.Frame(outer, bg=COLORS["border"], height=1).pack(fill="x", pady=(12, 10))
         btn_frame = tk.Frame(outer, bg=COLORS["bg"])
         btn_frame.pack(fill="x")
 
+        mode_label = {"installer": "Installed", "portable": "Portable", "source": "Source"}.get(
+            get_install_mode(), "Source"
+        )
+        tk.Label(
+            btn_frame,
+            text=f"v{__version__} ({mode_label})",
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 8))
+
+        make_button(
+            btn_frame,
+            "Check for Updates",
+            self._check_updates_now,
+            variant="accent_text",
+            size="sm",
+        ).pack(side="left")
+
         make_button(btn_frame, "Cancel", self.destroy, variant="secondary", size="md").pack(
             side="right", padx=(8, 0)
         )
         make_button(btn_frame, "Save Settings", self._save, variant="primary", size="md").pack(side="right")
+
+    def _check_updates_now(self) -> None:
+        self.destroy()
+        self.parent_app.check_for_updates_async(manual=True)
 
     @staticmethod
     def _entry(parent: tk.Widget, var: tk.StringVar, show: str = "") -> tk.Entry:
@@ -478,19 +525,266 @@ class SettingsDialog(tk.Toplevel):
         self.config.account_name = self.account_var.get().strip()
         self.config.stale_hours = stale_hrs
         self.config.poesessid = self.poesessid_var.get().strip()
+        self.config.auto_check_updates = self.auto_updates_var.get()
         self.config.save()
 
         self.parent_app.on_settings_saved()
         self.destroy()
 
 
+class UpdateDialog(tk.Toplevel):
+    """Dark-themed modal dialog to review release notes and install an app update."""
+
+    def __init__(self, parent: "PoE2CompanionApp", info: UpdateInfo) -> None:
+        super().__init__(parent.root)
+        self.parent_app = parent
+        self.info = info
+        self._downloading = False
+        self._cancel_event = threading.Event()
+
+        self.title(f"{APP_NAME} — Update Available")
+        self.configure(bg=COLORS["bg"])
+        self.resizable(False, False)
+        self.transient(parent.root)
+        self.attributes("-topmost", True)
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        self.update_idletasks()
+        if sys.platform == "win32":
+            apply_windows_dark_chrome(
+                self.winfo_id(), caption_hex=COLORS["bg"], border_hex=COLORS["border_bright"]
+            )
+        self.grab_set()
+
+        outer = tk.Frame(self, bg=COLORS["bg"], padx=18, pady=16)
+        outer.pack(fill="both", expand=True)
+
+        tk.Label(
+            outer,
+            text=f"New Version Available: v{info.latest_version}",
+            bg=COLORS["bg"],
+            fg=COLORS["gold_bright"],
+            font=("Segoe UI Semibold", 12),
+            anchor="w",
+        ).pack(fill="x")
+
+        mode_desc = {
+            "installer": "Windows Installer upgrade",
+            "portable": "Portable .exe update",
+            "source": "Running from source (download via GitHub)",
+        }.get(info.install_mode, info.install_mode)
+        size_mb = f" • {info.asset_size / (1024 * 1024):.1f} MB" if info.asset_size else ""
+        tk.Label(
+            outer,
+            text=f"Installed: v{info.current_version}  →  Latest: v{info.latest_version}  ({mode_desc}{size_mb})",
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        ).pack(fill="x", pady=(2, 10))
+
+        notes_wrap = tk.Frame(
+            outer, bg=COLORS["panel"], highlightthickness=1, highlightbackground=COLORS["border"]
+        )
+        notes_wrap.pack(fill="both", expand=True)
+
+        notes_text = tk.Text(
+            notes_wrap,
+            width=60,
+            height=11,
+            wrap="word",
+            bg=COLORS["panel"],
+            fg=COLORS["text"],
+            insertbackground=COLORS["text"],
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=10,
+            pady=8,
+        )
+        notes_scroll = ttk.Scrollbar(
+            notes_wrap,
+            orient="vertical",
+            command=notes_text.yview,
+            style="Dark.Vertical.TScrollbar",
+        )
+        notes_text.configure(yscrollcommand=notes_scroll.set)
+        notes_text.insert("1.0", info.release_notes or "No release notes provided.")
+        notes_text.configure(state="disabled")
+        notes_text.pack(side="left", fill="both", expand=True)
+        notes_scroll.pack(side="right", fill="y", padx=(0, 2), pady=2)
+
+        self.progress_lbl = tk.Label(
+            outer,
+            text=(
+                f"Ready to download {info.asset_name} (SHA-256 verified)."
+                if info.can_auto_install
+                else "Open the GitHub Release page to download the latest Windows installer."
+            ),
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+        self.progress_lbl.pack(fill="x", pady=(10, 4))
+
+        self.progress_bar = ttk.Progressbar(
+            outer,
+            orient="horizontal",
+            mode="determinate",
+            maximum=100,
+            style="Dark.Horizontal.TProgressbar",
+        )
+        self.progress_bar.pack(fill="x", pady=(0, 12))
+
+        btn_frame = tk.Frame(outer, bg=COLORS["bg"])
+        btn_frame.pack(fill="x")
+
+        self.github_btn = make_button(
+            btn_frame,
+            "Release Notes ↗",
+            lambda: webbrowser.open(info.html_url),
+            variant="accent_text",
+            size="sm",
+        )
+        self.github_btn.pack(side="left")
+
+        self.skip_btn = make_button(
+            btn_frame,
+            "Skip Version",
+            self._skip_version,
+            variant="ghost",
+            size="sm",
+        )
+        self.skip_btn.pack(side="left", padx=(6, 0))
+
+        self.later_btn = make_button(
+            btn_frame,
+            "Later",
+            self._on_cancel,
+            variant="secondary",
+            size="md",
+        )
+        self.later_btn.pack(side="right", padx=(8, 0))
+
+        if info.can_auto_install:
+            self.install_btn = make_button(
+                btn_frame,
+                "Install & Restart",
+                self._start_download,
+                variant="primary",
+                size="md",
+            )
+            self.install_btn.pack(side="right")
+        else:
+            self.install_btn = make_button(
+                btn_frame,
+                "Download on GitHub ↗",
+                lambda: webbrowser.open(info.html_url),
+                variant="primary",
+                size="md",
+            )
+            self.install_btn.pack(side="right")
+
+    def _skip_version(self) -> None:
+        if self._downloading:
+            return
+        self.parent_app.config.skipped_update_version = self.info.latest_version
+        self.parent_app.config.save()
+        self.parent_app._set_status(f"Skipped update v{self.info.latest_version}.")
+        self.destroy()
+
+    def _on_cancel(self) -> None:
+        if self._downloading:
+            self._cancel_event.set()
+            self.progress_lbl.configure(text="Cancelling download...", fg=COLORS["amber"])
+            return
+        self.destroy()
+
+    def _start_download(self) -> None:
+        if self._downloading:
+            return
+        self._downloading = True
+        self._cancel_event.clear()
+        self.install_btn.configure(state="disabled", text="Downloading...")
+        self.skip_btn.configure(state="disabled")
+        self.later_btn.configure(text="Cancel")
+        self.progress_bar.configure(value=0)
+        self.progress_lbl.configure(text=f"Downloading {self.info.asset_name}...", fg=COLORS["text"])
+
+        def worker() -> None:
+            def on_progress(done: int, total: int, phase: str) -> None:
+                def ui_update() -> None:
+                    if not self.winfo_exists():
+                        return
+                    if phase == "verifying":
+                        self.progress_bar.configure(value=100)
+                        self.progress_lbl.configure(
+                            text="Verifying SHA-256 checksum...", fg=COLORS["gold"]
+                        )
+                        return
+                    if total > 0:
+                        pct = min(100.0, (done / total) * 100.0)
+                        self.progress_bar.configure(value=pct)
+                        self.progress_lbl.configure(
+                            text=(
+                                f"Downloading {self.info.asset_name}: "
+                                f"{done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB ({pct:.0f}%)"
+                            ),
+                            fg=COLORS["text"],
+                        )
+                    else:
+                        self.progress_lbl.configure(
+                            text=f"Downloading {self.info.asset_name}: {done / (1024 * 1024):.1f} MB",
+                            fg=COLORS["text"],
+                        )
+
+                self.after(0, ui_update)
+
+            try:
+                downloaded_path = download_and_verify_update(
+                    self.info,
+                    progress_cb=on_progress,
+                    cancel_event=self._cancel_event,
+                )
+            except UpdateError as exc:
+                self.after(0, lambda msg=str(exc): self._on_download_failed(msg))
+                return
+
+            self.after(0, lambda p=downloaded_path: self._on_download_complete(p))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_download_failed(self, message: str) -> None:
+        if not self.winfo_exists():
+            return
+        self._downloading = False
+        self.install_btn.configure(state="normal", text="Install & Restart")
+        self.skip_btn.configure(state="normal")
+        self.later_btn.configure(text="Later")
+        self.progress_lbl.configure(text=message, fg=COLORS["red"])
+
+    def _on_download_complete(self, downloaded_path: Path) -> None:
+        if not self.winfo_exists():
+            return
+        self.progress_lbl.configure(
+            text="Verified ✓ Launching updater and restarting...", fg=COLORS["green"]
+        )
+        self.update_idletasks()
+        try:
+            self.parent_app.launch_update_and_exit(downloaded_path, self.info.install_mode)
+        except UpdateError as exc:
+            self._on_download_failed(str(exc))
+
+
 class PoE2CompanionApp:
     """Main Tkinter application supporting Full Queue View and Compact HUD mode."""
 
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, instance_mutex: Optional[int] = None) -> None:
         self.root = root
+        self._instance_mutex: Optional[int] = instance_mutex
         self.config = AppConfig.load()
         self.client = PoE2TradeClient(self.config)
+        self._available_update: Optional[UpdateInfo] = None
+        self._checking_updates: bool = False
 
         self.entries: List[QueueEntry] = []
         self.entries_by_id: Dict[int, QueueEntry] = {}
@@ -551,9 +845,11 @@ class PoE2CompanionApp:
         self._load_leagues_async(force=False)
         self._poll_clipboard()
         self._keep_on_top_tick()
+        if self.config.auto_check_updates:
+            self.root.after(1800, lambda: self.check_for_updates_async(manual=False))
 
     def _setup_window(self) -> None:
-        self.root.title("PoE 2 Price Companion")
+        self.root.title(APP_NAME)
         self.root.configure(bg=COLORS["bg"])
         self.root.minsize(360, 188)
         icon_path = RESOURCE_DIR / "assets" / "poe2_companion.ico"
@@ -650,6 +946,15 @@ class PoE2CompanionApp:
         style.map(
             "Dark.Vertical.TScrollbar",
             background=[("active", COLORS["gold"]), ("pressed", COLORS["gold_bright"])],
+        )
+        style.configure(
+            "Dark.Horizontal.TProgressbar",
+            troughcolor=COLORS["panel"],
+            background=COLORS["gold"],
+            bordercolor=COLORS["border"],
+            lightcolor=COLORS["gold"],
+            darkcolor=COLORS["gold"],
+            thickness=10,
         )
 
     # ------------------------------------------------------------------
@@ -783,6 +1088,14 @@ class PoE2CompanionApp:
             font=("Segoe UI", 8),
         )
         self.rates_badge_lbl.pack(side="right", padx=(0, 8))
+
+        self.update_btn = make_button(
+            tab_bar,
+            "↑ Update",
+            self._open_available_update,
+            variant="success",
+            size="sm",
+        )
 
         # Tab Body Container
         self.tab_body = tk.Frame(self.full_frame, bg=COLORS["bg"])
@@ -1170,6 +1483,17 @@ class PoE2CompanionApp:
         )
         self.status_lbl.pack(side="left", fill="x", expand=True)
 
+        self.version_lbl = tk.Label(
+            status_bar,
+            text=f"v{__version__}",
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        )
+        self.version_lbl.pack(side="right", padx=(10, 0))
+        self.version_lbl.bind("<Button-1>", lambda _e: self.check_for_updates_async(manual=True))
+
         self.totals_lbl = tk.Label(
             status_bar,
             text="Queue: 0 items | Priced: 0/0 | Total: 0 ex",
@@ -1539,7 +1863,100 @@ class PoE2CompanionApp:
     def _open_settings(self) -> None:
         self._modal_open = True
         dlg = SettingsDialog(self, self.config)
-        dlg.bind("<Destroy>", lambda _e: setattr(self, "_modal_open", False))
+        dlg.bind("<Destroy>", lambda e: setattr(self, "_modal_open", False) if e.widget is dlg else None)
+
+    def _open_available_update(self) -> None:
+        if self._available_update is not None:
+            self._open_update_dialog(self._available_update)
+        else:
+            self.check_for_updates_async(manual=True)
+
+    def _open_update_dialog(self, info: UpdateInfo) -> None:
+        self._modal_open = True
+        dlg = UpdateDialog(self, info)
+        dlg.bind("<Destroy>", lambda e: setattr(self, "_modal_open", False) if e.widget is dlg else None)
+
+    def check_for_updates_async(self, manual: bool = False) -> None:
+        """Check GitHub Releases in a background thread for a newer version."""
+        if self._checking_updates:
+            return
+        self._checking_updates = True
+        if manual:
+            self._set_status("Checking GitHub Releases for updates...")
+
+        def worker() -> None:
+            try:
+                info = check_for_update(current_version=__version__)
+            except UpdateError as exc:
+                self.root.after(0, lambda msg=str(exc): self._on_update_check_done(None, manual, msg))
+                return
+            self.root.after(0, lambda res=info: self._on_update_check_done(res, manual, ""))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_check_done(
+        self, info: Optional[UpdateInfo], manual: bool, error_msg: str
+    ) -> None:
+        self._checking_updates = False
+        if error_msg:
+            if manual:
+                self._set_status(f"Update check failed: {error_msg}")
+                self._modal_open = True
+                self._enforce_win32_topmost(False)
+                try:
+                    messagebox.showwarning("Update Check Failed", error_msg, parent=self.root)
+                finally:
+                    self._modal_open = False
+                    if self.config.compact_mode or self.config.always_on_top:
+                        self._enforce_win32_topmost(True)
+            return
+
+        if info is None:
+            if manual:
+                self._set_status(f"You are up to date (v{__version__}).")
+                self._modal_open = True
+                self._enforce_win32_topmost(False)
+                try:
+                    messagebox.showinfo(
+                        "Up to Date",
+                        f"{APP_NAME} v{__version__} is already the latest version.",
+                        parent=self.root,
+                    )
+                finally:
+                    self._modal_open = False
+                    if self.config.compact_mode or self.config.always_on_top:
+                        self._enforce_win32_topmost(True)
+            return
+
+        self._available_update = info
+        if hasattr(self, "update_btn"):
+            self.update_btn.configure(text=f"↑ Update v{info.latest_version}")
+            if not self.update_btn.winfo_ismapped():
+                self.update_btn.pack(side="right", padx=(0, 8))
+        if hasattr(self, "version_lbl"):
+            self.version_lbl.configure(
+                text=f"v{__version__} → v{info.latest_version}",
+                fg=COLORS["green"],
+            )
+
+        if manual:
+            self._open_update_dialog(info)
+        elif info.latest_version != self.config.skipped_update_version:
+            self._set_status(
+                f"Update v{info.latest_version} is available — click '↑ Update v{info.latest_version}' to install."
+            )
+
+    def launch_update_and_exit(self, downloaded_path: Path, install_mode: str) -> None:
+        """Persist state, release the single-instance mutex, start the updater, and exit."""
+        self._capture_full_window_size()
+        self._save_queue()
+        self.config.save()
+        if self._instance_mutex is not None:
+            release_single_instance_mutex(self._instance_mutex)
+            self._instance_mutex = None
+        apply_update(downloaded_path, install_mode)
+        self._stop_event.set()
+        self.root.destroy()
 
     # ------------------------------------------------------------------
     # Clipboard Polling & Queue Management
@@ -2837,10 +3254,23 @@ class PoE2CompanionApp:
         self._stop_event.set()
         self._save_queue()
         self.config.save()
+        if self._instance_mutex is not None:
+            release_single_instance_mutex(self._instance_mutex)
+            self._instance_mutex = None
         self.root.destroy()
 
 
 def main() -> None:
-    root = tk.Tk()
-    PoE2CompanionApp(root)
-    root.mainloop()
+    mutex_handle: Optional[int] = None
+    if sys.platform == "win32":
+        set_app_user_model_id(APP_ID)
+        mutex_handle, already_running = acquire_single_instance_mutex(APP_MUTEX_NAME)
+        if already_running:
+            focus_existing_window(APP_NAME)
+            return
+    try:
+        root = tk.Tk()
+        PoE2CompanionApp(root, instance_mutex=mutex_handle)
+        root.mainloop()
+    finally:
+        release_single_instance_mutex(mutex_handle)

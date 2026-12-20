@@ -21,13 +21,64 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Resolve version & generate Windows version metadata
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $ver = "${{ github.ref_name }}".TrimStart("v", "V")
+            $resolved = python scripts/generate_version_info.py --set-version $ver --print-version
+          } else {
+            $resolved = python scripts/generate_version_info.py --print-version
+          }
+          "APP_VERSION=$resolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Building PoE 2 Price Companion v$resolved"
+
       - name: Run unit tests
         run: python -m unittest discover -s tests -t . -v
 
       - name: Install PyInstaller
         run: python -m pip install --upgrade pip pyinstaller
 
-      - name: Build PoE2PriceCompanion.exe
+      - name: Build onedir bundle for Windows Installer
+        shell: cmd
+        run: |
+          python -m PyInstaller ^
+            --noconfirm ^
+            --clean ^
+            --onedir ^
+            --windowed ^
+            --name "PoE2PriceCompanion" ^
+            --icon "assets\poe2_companion.ico" ^
+            --version-file "build\version_info.txt" ^
+            --add-data "assets\poe2_companion.ico;assets" ^
+            --exclude-module numpy ^
+            --exclude-module pandas ^
+            --exclude-module openpyxl ^
+            --exclude-module xlrd ^
+            --exclude-module xlwings ^
+            --exclude-module pywin32 ^
+            --exclude-module win32clipboard ^
+            run.pyw
+
+      - name: Compile Inno Setup Windows Installer
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=$env:APP_VERSION" "installer\PoE2PriceCompanion.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build portable standalone PoE2PriceCompanion.exe
         shell: cmd
         run: |
           python -m PyInstaller ^
@@ -37,21 +88,30 @@ jobs:
             --windowed ^
             --name "PoE2PriceCompanion" ^
             --icon "assets\poe2_companion.ico" ^
+            --version-file "build\version_info.txt" ^
             --add-data "assets\poe2_companion.ico;assets" ^
+            --exclude-module numpy ^
+            --exclude-module pandas ^
+            --exclude-module openpyxl ^
+            --exclude-module xlrd ^
+            --exclude-module xlwings ^
+            --exclude-module pywin32 ^
+            --exclude-module win32clipboard ^
             run.pyw
 
-      - name: Generate SHA-256 checksum
+      - name: Generate SHA-256 checksums
         shell: pwsh
         run: |
-          $hash = (Get-FileHash -Algorithm SHA256 dist\PoE2PriceCompanion.exe).Hash.ToLower()
-          "$hash  PoE2PriceCompanion.exe" | Out-File -Encoding ascii dist\PoE2PriceCompanion.exe.sha256
-          Get-Content dist\PoE2PriceCompanion.exe.sha256
+          python scripts/generate_version_info.py --sha256 "dist\installer\PoE2PriceCompanion-Setup-$env:APP_VERSION.exe"
+          python scripts/generate_version_info.py --sha256 "dist\PoE2PriceCompanion.exe"
 
-      - name: Upload executable artifact
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: PoE2PriceCompanion-windows
+          name: PoE2PriceCompanion-windows-${{ env.APP_VERSION }}
           path: |
+            dist/installer/PoE2PriceCompanion-Setup-*.exe
+            dist/installer/PoE2PriceCompanion-Setup-*.exe.sha256
             dist/PoE2PriceCompanion.exe
             dist/PoE2PriceCompanion.exe.sha256
 
@@ -62,5 +122,7 @@ jobs:
           name: PoE 2 Price Companion ${{ github.ref_name }}
           generate_release_notes: true
           files: |
+            dist/installer/PoE2PriceCompanion-Setup-*.exe
+            dist/installer/PoE2PriceCompanion-Setup-*.exe.sha256
             dist/PoE2PriceCompanion.exe
             dist/PoE2PriceCompanion.exe.sha256

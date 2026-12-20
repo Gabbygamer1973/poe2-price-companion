@@ -1,0 +1,2 @@
+Installed via PoE 2 Price Companion Windows Setup.
+User data (config, cache, queue state) is stored in %LOCALAPPDATA%\PoE2PriceCompanion.

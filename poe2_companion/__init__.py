@@ -1,3 +1,9 @@
 """Path of Exile 2 Price Companion — ToS-safe clipboard appraisal tool."""
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
+
+APP_NAME = "PoE 2 Price Companion"
+APP_PUBLISHER = "Gabbygamer1973"
+APP_ID = "Gabbygamer1973.PoE2PriceCompanion"
+APP_MUTEX_NAME = "PoE2PriceCompanion_SingleInstance_Mutex"
+GITHUB_REPO = "Gabbygamer1973/poe2-price-companion"

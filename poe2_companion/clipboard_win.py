@@ -31,6 +31,8 @@ DWMWA_BORDER_COLOR = 34
 DWMWA_CAPTION_COLOR = 35
 DWMWA_TEXT_COLOR = 36
 DWMWCP_ROUND = 2
+ERROR_ALREADY_EXISTS = 183
+SW_RESTORE = 9
 
 
 class _MONITORINFO(ctypes.Structure):
@@ -107,6 +109,28 @@ if sys.platform == "win32":
     _kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
     _kernel32.GlobalFree.restype = wintypes.HGLOBAL
 
+    _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    _kernel32.CreateMutexW.restype = wintypes.HANDLE
+
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+
+    _user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    _user32.FindWindowW.restype = wintypes.HWND
+
+    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.ShowWindow.restype = wintypes.BOOL
+
+    _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    _user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    try:
+        _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        _shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [wintypes.LPCWSTR]
+        _shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+    except Exception:
+        _shell32 = None
+
     try:
         _dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
         _dwmapi.DwmSetWindowAttribute.argtypes = [
@@ -122,6 +146,57 @@ else:  # pragma: no cover
     _user32 = None
     _kernel32 = None
     _dwmapi = None
+    _shell32 = None
+
+
+def set_app_user_model_id(app_id: str) -> None:
+    """Register a Windows AppUserModelID for proper taskbar pinning and icon grouping."""
+    if _shell32 is None or not app_id:
+        return
+    try:
+        _shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except Exception:
+        pass
+
+
+def acquire_single_instance_mutex(mutex_name: str) -> tuple[Optional[int], bool]:
+    """Create a named Win32 mutex for single-instance enforcement and installer detection.
+
+    Returns:
+        (handle, already_running)
+    """
+    if _kernel32 is None or not mutex_name:
+        return None, False
+    handle = _kernel32.CreateMutexW(None, False, mutex_name)
+    if not handle:
+        return None, False
+    already_running = ctypes.get_last_error() == ERROR_ALREADY_EXISTS
+    if already_running:
+        _kernel32.CloseHandle(handle)
+        return None, True
+    return int(handle), False
+
+
+def release_single_instance_mutex(handle: Optional[int]) -> None:
+    """Release a previously acquired Win32 mutex handle."""
+    if _kernel32 is None or not handle:
+        return
+    try:
+        _kernel32.CloseHandle(wintypes.HANDLE(handle))
+    except Exception:
+        pass
+
+
+def focus_existing_window(title: str) -> bool:
+    """Bring an already-running PoE 2 Price Companion window to the foreground."""
+    if _user32 is None or not title:
+        return False
+    hwnd = _user32.FindWindowW(None, title)
+    if not hwnd:
+        return False
+    _user32.ShowWindow(hwnd, SW_RESTORE)
+    _user32.SetForegroundWindow(hwnd)
+    return True
 
 
 def get_toplevel_hwnd(child_hwnd: int) -> Optional[int]:

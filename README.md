@@ -30,16 +30,25 @@ Grinding Gear Games prohibits automated in-game clicking, stash sweeping, or mem
 - **Live League Exchange Rates & Per-Category Rules**
   - Auto-syncs current league `Divine ↔ Exalted` and `Chaos ↔ Exalted` rates, supports **Instant Buyout Only** for Uniques & Currency, custom priority mod keywords, auto-saved queues across restarts, and CSV export.
 
+- **Native Windows Installer & In-App Auto-Updater**
+  - Installs cleanly per-user (no UAC admin prompt) with Start Menu / Desktop shortcuts, optional Launch at Windows Startup, proper taskbar pinning, single-instance focus, and Add/Remove Programs uninstaller.
+  - Checks GitHub Releases automatically, displays release notes, verifies SHA-256 checksums before applying, and updates & restarts in one click.
+
 ---
 
-## Running the App
+## Installing & Running the App
 
-### Option A: Download Standalone Windows `.exe` (Recommended — No Python Required)
-👉 **[Download latest `PoE2PriceCompanion.exe` from GitHub Releases](https://github.com/Gabbygamer1973/poe2-price-companion/releases/latest)**
+### Option A: Windows Installer (Recommended — No Python Required)
+👉 **[Download latest `PoE2PriceCompanion-Setup-X.Y.Z.exe` from GitHub Releases](https://github.com/Gabbygamer1973/poe2-price-companion/releases/latest)**
 
-Double-click `PoE2PriceCompanion.exe` to run. *(If Windows SmartScreen warns on an unsigned open-source `.exe`, click **More info → Run anyway** — releases are built directly from this repository via GitHub Actions and include a `.sha256` checksum.)*
+Run the installer — it installs cleanly to `%LOCALAPPDATA%\Programs\PoE 2 Price Companion` (no admin UAC prompt required), creates Start Menu & Desktop shortcuts, stores your settings in `%LOCALAPPDATA%\PoE2PriceCompanion`, and supports 1-click **in-app auto-updates** with SHA-256 verification.
 
-### Option B: Run From Source (Python 3.10+, Zero Runtime Dependencies)
+### Option B: Portable Standalone `.exe`
+Download `PoE2PriceCompanion.exe` from **[GitHub Releases](https://github.com/Gabbygamer1973/poe2-price-companion/releases/latest)** and double-click to run. Settings and cache are stored in a `data\` folder next to the `.exe` (or `%LOCALAPPDATA%\PoE2PriceCompanion` if placed in a read-only folder).
+
+*(If Windows SmartScreen warns on an unsigned open-source `.exe`, click **More info → Run anyway** — releases are built directly from this repository via GitHub Actions and include `.sha256` checksums.)*
+
+### Option C: Run From Source (Python 3.10+, Zero Runtime Dependencies)
 Double-click `launch_poe2_companion.bat` or run:
 
 ```powershell
@@ -48,14 +57,22 @@ python run.py
 
 ---
 
-## Building the Standalone `.exe`
+## Building the Windows Installer & Portable `.exe`
 
+### Build Windows Installer (`.exe` Setup via PyInstaller + Inno Setup 6)
+```powershell
+pip install pyinstaller
+winget install JRSoftware.InnoSetup
+.\build_installer.bat
+```
+Output: `dist\installer\PoE2PriceCompanion-Setup-<version>.exe` (plus `.sha256` checksum).
+
+### Build Standalone Portable `.exe`
 ```powershell
 pip install pyinstaller
 .\build_exe.bat
 ```
-
-Output: `dist\PoE2PriceCompanion.exe` (portable—stores `config.json`, cache, and queue state in a `data\` folder next to the `.exe`, or `%LOCALAPPDATA%\PoE2PriceCompanion` if placed in a read-only folder).
+Output: `dist\PoE2PriceCompanion.exe` (plus `.sha256` checksum).
 
 ---
 

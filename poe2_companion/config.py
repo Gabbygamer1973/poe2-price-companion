@@ -9,12 +9,32 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List
 
+from . import __version__
+
+
+def is_installed_app(exe_dir: Path | None = None, frozen: bool | None = None) -> bool:
+    """Return True when running from an Inno Setup installed Windows app directory."""
+    is_frozen = getattr(sys, "frozen", False) if frozen is None else frozen
+    if not is_frozen:
+        return False
+    base = exe_dir if exe_dir is not None else Path(sys.executable).resolve().parent
+    return (base / ".installed").exists() or (base / "unins000.exe").exists()
+
 
 def _resolve_app_and_data_dirs() -> tuple[Path, Path, Path]:
-    """Resolve app, resource, and writable data directories (works both from source and PyInstaller .exe)."""
+    """Resolve app, resource, and writable data directories (source, portable .exe, and installed app)."""
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
         resource_dir = Path(getattr(sys, "_MEIPASS", exe_dir))
+        local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PoE2PriceCompanion"
+
+        # Installed Windows apps always store user data in %LOCALAPPDATA% so upgrades
+        # preserve settings/cache and keep the program directory clean.
+        if is_installed_app(exe_dir=exe_dir, frozen=True):
+            local_app.mkdir(parents=True, exist_ok=True)
+            return exe_dir, resource_dir, local_app
+
+        # Portable .exe prefers a sibling data\ folder, falling back to %LOCALAPPDATA% if read-only.
         candidate_data = exe_dir / "data"
         try:
             candidate_data.mkdir(parents=True, exist_ok=True)
@@ -23,7 +43,6 @@ def _resolve_app_and_data_dirs() -> tuple[Path, Path, Path]:
             probe.unlink(missing_ok=True)
             return exe_dir, resource_dir, candidate_data
         except OSError:
-            local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PoE2PriceCompanion"
             local_app.mkdir(parents=True, exist_ok=True)
             return exe_dir, resource_dir, local_app
 
@@ -31,6 +50,7 @@ def _resolve_app_and_data_dirs() -> tuple[Path, Path, Path]:
     return app_dir, app_dir, app_dir / "data"
 
 
+IS_INSTALLED = is_installed_app()
 APP_DIR, RESOURCE_DIR, DATA_DIR = _resolve_app_and_data_dirs()
 CONFIG_PATH = DATA_DIR / "config.json"
 CACHE_DIR = DATA_DIR / "cache"
@@ -91,7 +111,9 @@ class AppConfig:
     account_name: str = ""
     stale_hours: int = 24
     poesessid: str = ""
-    user_agent: str = "OAuth poe2-price-companion/1.0 (local-desktop-tool)"
+    auto_check_updates: bool = True
+    skipped_update_version: str = ""
+    user_agent: str = f"OAuth poe2-price-companion/{__version__} (local-desktop-tool)"
     currency_rates: Dict[str, float] = field(
         default_factory=lambda: dict(DEFAULT_CURRENCY_RATES_IN_EXALTED)
     )
