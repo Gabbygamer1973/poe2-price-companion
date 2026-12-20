@@ -2017,9 +2017,17 @@ class PoE2CompanionApp:
             fg=COLORS["gold"],
             font=("Segoe UI Semibold", 9),
         ).pack(side="left")
+        self.queue_sel_badge_lbl = tk.Label(
+            q_header,
+            text="",
+            bg=COLORS["bg"],
+            fg=COLORS["accent"],
+            font=("Segoe UI Semibold", 8),
+        )
+        self.queue_sel_badge_lbl.pack(side="left", padx=(8, 0))
         tk.Label(
             q_header,
-            text="Hover items in PoE 2 and press Ctrl+C to scan",
+            text="Ctrl/Shift+Click to multi-select  ·  Ctrl+C in PoE 2 to scan",
             bg=COLORS["bg"],
             fg=COLORS["muted"],
             font=("Segoe UI", 8),
@@ -2031,7 +2039,7 @@ class PoE2CompanionApp:
         self.queue_wrap.pack(fill="both", expand=True)
 
         cols = ("idx", "item", "tier", "price", "range", "comps", "status", "done")
-        self.queue_tree = ttk.Treeview(self.queue_wrap, columns=cols, show="headings", selectmode="browse")
+        self.queue_tree = ttk.Treeview(self.queue_wrap, columns=cols, show="headings", selectmode="extended")
         col_specs = [
             ("idx", "#", 30, "center", False),
             ("item", "Item", 195, "w", True),
@@ -2069,18 +2077,23 @@ class PoE2CompanionApp:
         self.queue_tree.bind("<<TreeviewSelect>>", self._on_queue_select)
         self.queue_tree.bind("<Double-1>", lambda _e: self._copy_selected_price(mode="number"))
         self.queue_tree.bind("<Button-3>", self._on_queue_right_click)
+        self.queue_tree.bind("<Control-a>", self._select_all_queue)
+        self.queue_tree.bind("<Control-A>", self._select_all_queue)
+        self.queue_tree.bind("<Delete>", lambda _e: self._remove_selected())
 
         # Queue Action Bar
         q_actions = tk.Frame(left_pane, bg=COLORS["bg"], pady=8)
         q_actions.pack(fill="x")
 
-        self._small_btn(q_actions, "Done ✓ & Copy Next", self._mark_done_and_next, primary=True).pack(
-            side="left", padx=(0, 6)
-        )
-        self._small_btn(q_actions, "Re-check", self._recheck_selected).pack(side="left", padx=(0, 6))
-        self._small_btn(q_actions, "Remove", self._remove_selected).pack(side="left", padx=(0, 6))
+        self.q_done_btn = self._small_btn(q_actions, "Done ✓ & Copy Next", self._mark_done_and_next, primary=True)
+        self.q_done_btn.pack(side="left", padx=(0, 6))
+        self.q_recheck_btn = self._small_btn(q_actions, "Re-check", self._recheck_selected)
+        self.q_recheck_btn.pack(side="left", padx=(0, 6))
+        self.q_remove_btn = self._small_btn(q_actions, "Remove", self._remove_selected)
+        self.q_remove_btn.pack(side="left", padx=(0, 6))
         self._small_btn(q_actions, "Clear", self._clear_queue).pack(side="left", padx=(0, 6))
-        self._small_btn(q_actions, "Export CSV", self._export_csv).pack(side="right")
+        self.q_export_btn = self._small_btn(q_actions, "Export CSV", self._export_csv)
+        self.q_export_btn.pack(side="right")
         self._small_btn(q_actions, "+ Test Item", self._add_sample_item).pack(side="right", padx=(0, 6))
 
         # RIGHT PANE: Selected Item Inspector
@@ -3284,7 +3297,7 @@ class PoE2CompanionApp:
 
         mcols = ("item", "price", "tab", "method", "age", "health")
         self.my_listings_tree = ttk.Treeview(
-            self.my_listings_wrap, columns=mcols, show="headings", selectmode="browse"
+            self.my_listings_wrap, columns=mcols, show="headings", selectmode="extended"
         )
         for cid, heading, width, anchor, stretch in [
             ("item", "Listed Item", 330, "w", True),
@@ -3313,6 +3326,14 @@ class PoE2CompanionApp:
         self.my_listings_tree.configure(yscrollcommand=m_scroll.set)
         self.my_listings_tree.pack(side="left", fill="both", expand=True)
         m_scroll.pack(side="right", fill="y", padx=(0, 2), pady=2)
+        self.my_listings_tree.bind(
+            "<Control-a>",
+            lambda _e: (self.my_listings_tree.selection_set(self.my_listings_tree.get_children()), "break")[1],
+        )
+        self.my_listings_tree.bind(
+            "<Control-A>",
+            lambda _e: (self.my_listings_tree.selection_set(self.my_listings_tree.get_children()), "break")[1],
+        )
 
         # Action Row
         act = tk.Frame(self.listings_tab_frame, bg=COLORS["bg"], pady=8)
@@ -3627,17 +3648,24 @@ class PoE2CompanionApp:
     def _reprice_selected_my_listing(self) -> None:
         sel = self.my_listings_tree.selection()
         if not sel:
-            self._set_status("Select one of your listings first.")
+            self._set_status("Select one or more of your listings first.")
             return
-        ml = self.my_listings_by_id.get(sel[0])
-        if not ml:
-            return
-        parsed = parsed_item_from_my_listing(ml)
-        if not parsed:
-            self._set_status("Could not parse this listing for re-pricing.")
+        parsed_batch: List[ParsedItem] = []
+        for lid in sel:
+            ml = self.my_listings_by_id.get(lid)
+            if not ml:
+                continue
+            parsed = parsed_item_from_my_listing(ml)
+            if parsed:
+                parsed_batch.append(parsed)
+        if not parsed_batch:
+            self._set_status("Could not parse the selected listing(s) for re-pricing.")
             return
         self._switch_tab("queue")
-        self.ingest_parsed_item(parsed)
+        for parsed in parsed_batch:
+            self.ingest_parsed_item(parsed)
+        if len(parsed_batch) > 1:
+            self._set_status(f"Queued {len(parsed_batch)} listings from My Listings for re-pricing.")
 
     # ------------------------------------------------------------------
     # Queue & Inspector Rendering
@@ -3978,11 +4006,48 @@ class PoE2CompanionApp:
             eid = int(row_id)
         except ValueError:
             return
-        self._select_entry(eid)
-        entry = self.entries_by_id.get(eid)
-        if not entry:
+
+        current_sel = self.queue_tree.selection()
+        if row_id not in current_sel:
+            self._select_entry(eid)
+        else:
+            self._selected_entry_id = eid
+            self.queue_tree.focus(row_id)
+
+        selected = self._selected_entries()
+        if not selected:
             return
 
+        if len(selected) > 1:
+            n = len(selected)
+            has_any_est = any(e.estimate is not None for e in selected)
+            self._show_context_popup(
+                event.x_root,
+                event.y_root,
+                [
+                    (f"Mark {n} Selected Done ✓", self._mark_done_and_next, True),
+                    (f"Mark {n} Selected Undone", self._mark_selected_undone, True),
+                    (f"Re-check {n} Selected", self._recheck_selected, True),
+                    None,
+                    (
+                        f"Nudge {n} Selected Prices -10%",
+                        lambda: self._nudge_selected_batch(delta_pct=-10.0),
+                        has_any_est,
+                    ),
+                    (
+                        f"Nudge {n} Selected Prices +10%",
+                        lambda: self._nudge_selected_batch(delta_pct=10.0),
+                        has_any_est,
+                    ),
+                    (f"Copy Price Summary ({n} items)", self._copy_batch_summary, has_any_est),
+                    (f"Export {n} Selected to CSV", self._export_csv, True),
+                    None,
+                    (f"Remove {n} Selected", self._remove_selected, True),
+                ],
+            )
+            return
+
+        entry = selected[0]
         comps = list(self._comps_order) if self._comps_order else (
             list(entry.search_result.listings) if entry.search_result else []
         )
@@ -4009,6 +4074,11 @@ class PoE2CompanionApp:
                     "Copy Suggested Price",
                     lambda: self._copy_selected_price("number"),
                     entry.estimate is not None,
+                ),
+                (
+                    "Mark as Undone" if entry.done else "Mark Done ✓ & Copy Next",
+                    self._mark_selected_undone if entry.done else self._mark_done_and_next,
+                    True,
                 ),
                 ("Re-check Price", self._recheck_selected, True),
                 (
@@ -4099,13 +4169,80 @@ class PoE2CompanionApp:
         if entry:
             self._render_inspector(entry)
             self._render_hud(entry)
+        self._refresh_selection_ui()
+
+    def _select_all_queue(self, _event=None) -> str:
+        children = self.queue_tree.get_children()
+        if children:
+            self.queue_tree.selection_set(children)
+            self._on_queue_select()
+        return "break"
+
+    def _selected_entries(self) -> List[QueueEntry]:
+        """Return all selected QueueEntry objects in display order (falling back to current entry)."""
+        sel = self.queue_tree.selection()
+        entries: List[QueueEntry] = []
+        for iid in sel:
+            try:
+                eid = int(iid)
+            except ValueError:
+                continue
+            entry = self.entries_by_id.get(eid)
+            if entry is not None:
+                entries.append(entry)
+        if not entries:
+            cur = self._current_entry()
+            if cur is not None:
+                entries.append(cur)
+        return entries
+
+    def _refresh_selection_ui(self) -> None:
+        """Update batch count badge and action button labels based on multi-selection."""
+        sel_entries = [
+            self.entries_by_id[int(iid)]
+            for iid in self.queue_tree.selection()
+            if iid.isdigit() and int(iid) in self.entries_by_id
+        ]
+        n = len(sel_entries)
+        if n > 1:
+            sel_ex = sum(
+                (e.estimate.suggested_exalted * e.estimate.stack_size)
+                for e in sel_entries
+                if e.estimate is not None
+            )
+            div_rate = float(self.config.currency_rates.get("divine", 120.0) or 120.0)
+            val_part = f" (~{format_compact_ex(sel_ex, divine_rate=div_rate)})" if sel_ex > 0 else ""
+            if hasattr(self, "queue_sel_badge_lbl"):
+                self.queue_sel_badge_lbl.configure(text=f"·  {n} selected{val_part}")
+            if hasattr(self, "q_done_btn"):
+                self.q_done_btn.configure(text=f"Mark {n} Done ✓")
+            if hasattr(self, "q_recheck_btn"):
+                self.q_recheck_btn.configure(text=f"Re-check ({n})")
+            if hasattr(self, "q_remove_btn"):
+                self.q_remove_btn.configure(text=f"Remove ({n})")
+            if hasattr(self, "q_export_btn"):
+                self.q_export_btn.configure(text=f"Export CSV ({n})")
+        else:
+            if hasattr(self, "queue_sel_badge_lbl"):
+                self.queue_sel_badge_lbl.configure(text="")
+            if hasattr(self, "q_done_btn"):
+                self.q_done_btn.configure(text="Done ✓ & Copy Next")
+            if hasattr(self, "q_recheck_btn"):
+                self.q_recheck_btn.configure(text="Re-check")
+            if hasattr(self, "q_remove_btn"):
+                self.q_remove_btn.configure(text="Remove")
+            if hasattr(self, "q_export_btn"):
+                self.q_export_btn.configure(text="Export CSV")
 
     def _on_queue_select(self, _event=None) -> None:
         sel = self.queue_tree.selection()
         if not sel:
+            self._refresh_selection_ui()
             return
+        focus_iid = self.queue_tree.focus()
+        target_iid = focus_iid if focus_iid in sel else sel[-1]
         try:
-            eid = int(sel[0])
+            eid = int(target_iid)
         except ValueError:
             return
         self._selected_entry_id = eid
@@ -4113,6 +4250,7 @@ class PoE2CompanionApp:
         if entry:
             self._render_inspector(entry)
             self._render_hud(entry)
+        self._refresh_selection_ui()
 
     def _render_inspector(self, entry: QueueEntry) -> None:
         item = entry.item
@@ -4322,16 +4460,20 @@ class PoE2CompanionApp:
         webbrowser.open(entry.search_result.trade_url)
 
     def _mark_done_and_next(self) -> None:
-        entry = self._current_entry()
-        if not entry:
+        selected = self._selected_entries()
+        if not selected:
             return
-        entry.done = True
-        self._refresh_entry_ui(entry.entry_id)
 
-        # Find next unpriced/undone item in queue
-        idx = self.entries.index(entry)
+        for entry in selected:
+            entry.done = True
+            self._refresh_entry_ui(entry.entry_id)
+
+        last_entry = selected[-1]
+        idx = self.entries.index(last_entry)
         candidates = self.entries[idx + 1 :] + self.entries[:idx]
         next_entry = next((e for e in candidates if not e.done), None)
+
+        prefix = f"Marked {len(selected)} items done ✓" if len(selected) > 1 else "Done ✓"
         if next_entry:
             self._select_entry(next_entry.entry_id)
             if next_entry.estimate:
@@ -4342,35 +4484,90 @@ class PoE2CompanionApp:
                 )
                 self._write_clipboard(text)
                 self._set_status(
-                    f"Done ✓ Next: {next_entry.item.display_name} — copied '{text}' to clipboard"
+                    f"{prefix} Next: {next_entry.item.display_name} — copied '{text}' to clipboard"
                 )
             else:
-                self._set_status(f"Done ✓ Selected next: {next_entry.item.display_name}")
+                self._set_status(f"{prefix} Selected next: {next_entry.item.display_name}")
         else:
-            self._set_status("All items in the stash queue are marked priced ✓")
+            self._set_status(
+                f"{prefix} All items in the stash queue are marked priced ✓"
+                if len(selected) > 1
+                else "All items in the stash queue are marked priced ✓"
+            )
+        self._refresh_selection_ui()
         self._save_queue()
 
-    def _recheck_selected(self) -> None:
-        entry = self._current_entry()
-        if not entry:
+    def _mark_selected_undone(self) -> None:
+        selected = self._selected_entries()
+        if not selected:
             return
-        entry.status = "Queued"
-        entry.error_message = ""
-        self._refresh_entry_ui(entry.entry_id)
-        self._work_queue.put(entry.entry_id)
+        for entry in selected:
+            entry.done = False
+            self._refresh_entry_ui(entry.entry_id)
+        self._refresh_selection_ui()
+        self._save_queue()
+        self._set_status(
+            f"Marked {len(selected)} items as undone."
+            if len(selected) > 1
+            else f"Marked {selected[0].item.display_name} as undone."
+        )
+
+    def _nudge_selected_batch(self, *, delta_pct: float) -> None:
+        selected = [e for e in self._selected_entries() if e.estimate is not None]
+        if not selected:
+            self._set_status("No priced items in selection to adjust.")
+            return
+        for entry in selected:
+            assert entry.estimate is not None
+            entry.estimate = nudge_estimate(entry.estimate, self.config, delta_pct=delta_pct)
+            self._refresh_entry_ui(entry.entry_id)
+        self._refresh_selection_ui()
+        self._save_queue()
+        sign = "+" if delta_pct > 0 else ""
+        self._set_status(f"Adjusted {len(selected)} selected item(s) by {sign}{delta_pct:g}%.")
+
+    def _copy_batch_summary(self) -> None:
+        selected = [e for e in self._selected_entries() if e.estimate is not None]
+        if not selected:
+            self._set_status("No priced items in selection to copy.")
+            return
+        div_rate = float(self.config.currency_rates.get("divine", 120.0) or 120.0)
+        lines = [
+            f"{e.item.display_name} — {e.estimate.format_display(div_rate)}"
+            for e in selected
+            if e.estimate is not None
+        ]
+        self._write_clipboard("\n".join(lines))
+        self._set_status(f"Copied price summary for {len(lines)} selected items to clipboard.")
+
+    def _recheck_selected(self) -> None:
+        selected = self._selected_entries()
+        if not selected:
+            return
+        for entry in selected:
+            entry.status = "Queued"
+            entry.error_message = ""
+            self._refresh_entry_ui(entry.entry_id)
+            self._work_queue.put(entry.entry_id)
+        if len(selected) > 1:
+            self._set_status(f"Queued {len(selected)} selected items for re-check...")
 
     def _remove_selected(self) -> None:
-        entry = self._current_entry()
-        if not entry:
+        selected = self._selected_entries()
+        if not selected:
             return
-        iid = str(entry.entry_id)
-        if self.queue_tree.exists(iid):
-            self.queue_tree.delete(iid)
-        self.entries.remove(entry)
-        del self.entries_by_id[entry.entry_id]
+        removed_ids = {e.entry_id for e in selected}
+        first_idx = min(self.entries.index(e) for e in selected)
+        for entry in selected:
+            iid = str(entry.entry_id)
+            if self.queue_tree.exists(iid):
+                self.queue_tree.delete(iid)
+            self.entries.remove(entry)
+            self.entries_by_id.pop(entry.entry_id, None)
         self._selected_entry_id = None
         if self.entries:
-            self._select_entry(self.entries[-1].entry_id)
+            next_idx = min(first_idx, len(self.entries) - 1)
+            self._select_entry(self.entries[next_idx].entry_id)
         else:
             self.insp_name_lbl.configure(text="No item selected", fg=COLORS["gold"])
             self.insp_meta_lbl.configure(text="Copy any item in Path of Exile 2 with Ctrl+C to appraise it.")
@@ -4384,8 +4581,11 @@ class PoE2CompanionApp:
             self.hud_meta_lbl.configure(text="")
             self.hud_tier_lbl.configure(text="", bg=COLORS["panel"])
             self._populate_comps_tree([])
+            self._refresh_selection_ui()
         self._update_totals()
         self._save_queue()
+        if len(removed_ids) > 1:
+            self._set_status(f"Removed {len(removed_ids)} selected items from queue.")
 
     def _clear_queue(self) -> None:
         if not self.entries:
@@ -4410,6 +4610,7 @@ class PoE2CompanionApp:
         for child in self.mods_inner.winfo_children():
             child.destroy()
         self._update_totals()
+        self._refresh_selection_ui()
         self._save_queue()
 
     def on_settings_saved(self) -> None:
@@ -4431,7 +4632,9 @@ class PoE2CompanionApp:
             self._set_status("Settings saved & price estimates recalculated.")
 
     def _export_csv(self) -> None:
-        if not self.entries:
+        selected = self._selected_entries()
+        export_items = selected if len(selected) > 1 else list(self.entries)
+        if not export_items:
             self._modal_open = True
             self._enforce_win32_topmost(False)
             try:
@@ -4447,7 +4650,11 @@ class PoE2CompanionApp:
         try:
             path_str = filedialog.asksaveasfilename(
                 parent=self.root,
-                title="Export Stash Appraisal Queue",
+                title=(
+                    f"Export {len(export_items)} Selected Items"
+                    if len(selected) > 1
+                    else "Export Stash Appraisal Queue"
+                ),
                 defaultextension=".csv",
                 initialfile=f"poe2_stash_prices_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
                 filetypes=[("CSV files", "*.csv")],
@@ -4475,7 +4682,7 @@ class PoE2CompanionApp:
                     "Trade URL",
                 ]
             )
-            for e in self.entries:
+            for e in export_items:
                 writer.writerow(
                     [
                         e.entry_id,
@@ -4491,7 +4698,8 @@ class PoE2CompanionApp:
                         e.search_result.trade_url if e.search_result else "",
                     ]
                 )
-        self._set_status(f"Exported {len(self.entries)} items to {Path(path_str).name}")
+        scope = "selected items" if len(selected) > 1 else "items"
+        self._set_status(f"Exported {len(export_items)} {scope} to {Path(path_str).name}")
 
     def _set_status(self, message: str) -> None:
         if hasattr(self, "status_lbl"):

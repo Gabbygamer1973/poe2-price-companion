@@ -68,11 +68,13 @@ Grinding Gear Games prohibits automated clicking, stash sweeping, and memory rea
 - If fewer than 3 comparables match your exact roll combination, the app automatically broadens the search in staged fallback steps so you still get a reliable market signal (noted in the Inspector).
 - To refine any estimate manually, check or uncheck individual lines under **PARSED MODIFIERS** and click **`Re-check`**.
 
-### Queue Controls
+### Queue Controls & Batch Processing
 - **Click any column header** (`#`, `Item`, `Tier`, `Suggested`, `Market Range`, `Comps`, `Status`, `✓`) to sort.
 - **Double-click a row** to copy its suggested price immediately.
-- **Right-click a row** to inspect the item card, compare side-by-side with the top comparable, copy price, re-check, open on `poe2trade`, or remove it.
-- **Auto-Save & Export**: Your queue is automatically saved across app restarts, and you can export the current batch via **`Export CSV`**.
+- **Multi-select for batch actions**: Use **`Ctrl+Click`**, **`Shift+Click`**, or **`Ctrl+A`** to select multiple appraisals (a live count & estimated value badge appears in the queue header). Action buttons and right-click menus automatically switch to batch mode:
+  - **Mark N Done ✓ / Undone**, **Re-check (N)**, **Remove (N)** (or press **`Delete`**), **Nudge Selected Prices ±10%**, **Copy Price Summary**, and **Export Selected to CSV**.
+- **Right-click a single row** to inspect the item card, compare side-by-side with the top comparable, copy price, re-check, open on `poe2trade`, or remove it.
+- **Auto-Save & Export**: Your queue is automatically saved across app restarts, and you can export the full queue (or just your selected batch) via **`Export CSV`**.
 
 ---
 
@@ -130,7 +132,7 @@ Switch to the **`My Listings`** tab to monitor your live `poe2trade` items:
 - **Account Setup**: Enter your PoE account (`Name#1234`), or add your `POESESSID` cookie in **Settings** to auto-detect your account and receive higher trade API rate limits.
 - **Listing Health**: Flags **Instant Buyout** vs. **Whisper (Tab)** listings and highlights **Stale** items listed longer than your configured threshold (default `24h`).
 - **Sold Item Detection**: Each refresh compares against your previous snapshot and logs items that sold or left your stash in the **Recently Sold** panel with an estimated total value.
-- **1-Click Re-Price**: Select any stale or underperforming listing and click **`Re-price Selected in Queue`** to send it straight to the Appraisal Queue.
+- **Batch Re-Price**: Select one or multiple stale listings (`Ctrl+Click` / `Shift+Click` / `Ctrl+A`) and click **`Re-price Selected in Queue`** to queue all of them for fresh appraisal at once.
 
 ### Connecting Your `POESESSID` (Guided 1-Copy Setup — Optional)
 You don't have to hunt for cookies manually — the app includes a built-in guided setup:
