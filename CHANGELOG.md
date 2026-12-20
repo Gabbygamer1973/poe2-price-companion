@@ -2,6 +2,15 @@
 
 All notable changes to **PoE 2 Price Companion** are documented in this file.
 
+## [1.5.1] - 2026-12-19
+### Added
+- **In-App Start with Windows Toggle**: Enable or disable launching automatically on Windows sign-in directly under **Settings → Windows Startup & System Tray** (`HKCU\...\Run`, synced with the Windows installer and legacy Startup shortcuts).
+- **Start Minimized to System Tray**: Optional setting (`--minimized`) to start silently in the Windows notification area on sign-in without flashing over your desktop.
+- **Formatted Patch Notes in Update Dialog**: Releases now publish curated patch notes automatically and render Markdown headings, bold highlights, inline code, and bullets cleanly in the **Update Available** window.
+
+### Fixed
+- Prevented the background topmost refresh tick from touching the window while hidden in the system tray.
+
 ## [1.5.0] - 2026-12-19
 ### Added
 - **7-Day Currency History Backfill**: Automatically pulls 7-day `Divine`, `Chaos`, and `Annul` sparkline trends from `poe.ninja` on first launch in a league and merges them behind live hourly `poe2trade` snapshots.

@@ -60,7 +60,10 @@ Source: "installed_marker.txt"; DestDir: "{app}"; DestName: ".installed"; Flags:
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "ToS-safe Path of Exile 2 price appraisal companion"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Comment: "ToS-safe Path of Exile 2 price appraisal companion"
-Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: startupicon; Comment: "Launch PoE 2 Price Companion on Windows startup"
+
+[Registry]
+; Shared HKCU Run entry (kept in sync with the in-app Settings → Start with Windows toggle)
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "PoE2PriceCompanion"; ValueData: """{app}\{#MyAppExeName}"""; Tasks: startupicon; Flags: uninsdeletevalue
 
 [Run]
 ; Interactive installation checkbox
@@ -92,7 +95,15 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: string;
+  LegacyLnk: string;
 begin
+  if CurUninstallStep = usUninstall then
+  begin
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'PoE2PriceCompanion');
+    LegacyLnk := ExpandConstant('{userstartup}\{#MyAppName}.lnk');
+    if FileExists(LegacyLnk) then
+      DeleteFile(LegacyLnk);
+  end;
   if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
   begin
     DataDir := ExpandConstant('{localappdata}\PoE2PriceCompanion');

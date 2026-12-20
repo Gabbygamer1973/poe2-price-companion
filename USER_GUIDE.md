@@ -176,6 +176,9 @@ You don't have to hunt for cookies manually — the app includes a built-in guid
 | **Auto-copy suggested price** | Automatically copies the price to clipboard as soon as a lookup finishes | `Off` |
 | **Auto-copy format** | `number` (e.g. `45` for Merchant tabs) or `note` (`~price 45 chaos`) | `number` |
 | **Stale listing alert (hrs)** | Age threshold before My Listings flags an item as Stale | `24 hrs` |
+| **Launch automatically when Windows starts** | Registers the app to start automatically on Windows sign-in (`HKCU\...\Run`) | `Off` |
+| **Start minimized to system tray** | Launches quietly into the Windows system tray when started with Windows (`--minimized`) | `Off` |
+| **Close button minimizes to tray** | Clicking `X` hides the app to the system tray instead of exiting | `Off` |
 | **Auto-check updates & interval** | Checks GitHub Releases on startup and periodically in the background | `On` / `4 hrs` |
 
 ---

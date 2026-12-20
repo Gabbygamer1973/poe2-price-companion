@@ -121,6 +121,8 @@ class AppConfig:
     hotkey_toggle_hud: str = "Alt+Q"
     hotkey_done_next: str = "Alt+D"
     hotkey_copy_price: str = "Alt+E"
+    start_with_windows: bool = False
+    start_minimized_to_tray: bool = False
     minimize_to_tray: bool = False
     auto_check_updates: bool = True
     update_check_interval_hours: int = 4

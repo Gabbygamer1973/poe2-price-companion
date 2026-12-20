@@ -258,6 +258,105 @@ class TestUpdater(unittest.TestCase):
             self.assertIn("- Fix quick crash", fallback)
             self.assertIn("compare/v1.5.0...v1.5.1", fallback)
 
+    def test_windows_startup_registration_and_legacy_cleanup(self) -> None:
+        from poe2_companion import startup_win
+
+        # Frozen executable command
+        cmd_frozen = startup_win.build_startup_command(
+            minimized=False,
+            executable=r"C:\Apps\PoE2PriceCompanion.exe",
+            frozen=True,
+        )
+        self.assertEqual(cmd_frozen, r'"C:\Apps\PoE2PriceCompanion.exe"')
+
+        cmd_min = startup_win.build_startup_command(
+            minimized=True,
+            executable=r"C:\Apps\PoE2PriceCompanion.exe",
+            frozen=True,
+        )
+        self.assertEqual(cmd_min, r'"C:\Apps\PoE2PriceCompanion.exe" --minimized')
+
+        # Source launch command
+        cmd_src = startup_win.build_startup_command(
+            minimized=True,
+            executable=r"C:\Python\python.exe",
+            frozen=False,
+            script_path=Path(r"C:\Repo\run.py"),
+        )
+        self.assertIn("run.py", cmd_src)
+        self.assertTrue(cmd_src.endswith(" --minimized"))
+
+        # Mock winreg + legacy .lnk shortcut cleanup
+        store: dict[str, str] = {}
+
+        class _FakeKey:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return None
+
+        class _FakeWinreg:
+            HKEY_CURRENT_USER = 1
+            KEY_READ = 2
+            KEY_SET_VALUE = 4
+            REG_SZ = 1
+
+            @staticmethod
+            def OpenKey(_root, _subkey, _res, _access):
+                return _FakeKey()
+
+            @staticmethod
+            def CreateKeyEx(_root, _subkey, _res, _access):
+                return _FakeKey()
+
+            @staticmethod
+            def QueryValueEx(_key, name):
+                if name not in store:
+                    raise FileNotFoundError(name)
+                return store[name], 1
+
+            @staticmethod
+            def SetValueEx(_key, name, _res, _rtype, value):
+                store[name] = value
+
+            @staticmethod
+            def DeleteValue(_key, name):
+                if name not in store:
+                    raise FileNotFoundError(name)
+                del store[name]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_lnk = Path(tmp) / "PoE 2 Price Companion.lnk"
+            legacy_lnk.write_bytes(b"LNK")
+
+            with mock.patch.object(startup_win, "winreg", _FakeWinreg):
+                # Legacy shortcut alone should report startup enabled
+                self.assertTrue(startup_win.is_windows_startup_enabled(legacy_shortcut=legacy_lnk))
+                self.assertFalse(startup_win.is_windows_startup_minimized())
+
+                # Enabling writes HKCU Run with --minimized and deletes legacy shortcut
+                ok = startup_win.set_windows_startup(
+                    True, minimized=True, legacy_shortcut=legacy_lnk
+                )
+                self.assertTrue(ok)
+                self.assertFalse(legacy_lnk.exists())
+                self.assertTrue(startup_win.is_windows_startup_enabled(legacy_shortcut=legacy_lnk))
+                self.assertTrue(startup_win.is_windows_startup_minimized())
+
+                # Disabling removes HKCU Run value cleanly
+                ok = startup_win.set_windows_startup(False, legacy_shortcut=legacy_lnk)
+                self.assertTrue(ok)
+                self.assertFalse(startup_win.is_windows_startup_enabled(legacy_shortcut=legacy_lnk))
+
+                # Persists in AppConfig
+                cfg_path = Path(tmp) / "config.json"
+                cfg = AppConfig(start_with_windows=True, start_minimized_to_tray=True)
+                cfg.save(cfg_path)
+                loaded = AppConfig.load(cfg_path)
+                self.assertTrue(loaded.start_with_windows)
+                self.assertTrue(loaded.start_minimized_to_tray)
+
 
 if __name__ == "__main__":
     unittest.main()

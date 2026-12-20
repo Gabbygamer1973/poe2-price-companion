@@ -59,6 +59,11 @@ from .rate_history import (
     load_league_history,
     record_rate_snapshot,
 )
+from .startup_win import (
+    is_windows_startup_enabled,
+    is_windows_startup_minimized,
+    set_windows_startup,
+)
 from .tray_win import SystemTrayIcon
 from .storage import (
     diff_and_save_listings_snapshot,
@@ -427,6 +432,24 @@ class SettingsDialog(tk.Toplevel):
         self.hk_copy_var = tk.StringVar(value=config.hotkey_copy_price)
         l_fld("Copy Suggested Price:", self._entry(left_col, self.hk_copy_var))
 
+        l_sec("WINDOWS STARTUP & SYSTEM TRAY")
+        startup_active = (
+            is_windows_startup_enabled() if sys.platform == "win32" else config.start_with_windows
+        )
+        startup_min = (
+            (is_windows_startup_minimized() if startup_active else config.start_minimized_to_tray)
+            if sys.platform == "win32"
+            else config.start_minimized_to_tray
+        )
+        self.start_with_windows_var = tk.BooleanVar(value=startup_active)
+        l_chk("Launch automatically when Windows starts", self.start_with_windows_var)
+
+        self.start_minimized_var = tk.BooleanVar(value=startup_min)
+        l_chk("Start minimized to system tray on Windows startup", self.start_minimized_var)
+
+        self.minimize_tray_var = tk.BooleanVar(value=config.minimize_to_tray)
+        l_chk("Close button minimizes to Windows system tray", self.minimize_tray_var)
+
         # RIGHT COLUMN: Value Tiers, Clipboard & My Listings Session
         r_sec("VALUE TIERS & AUDIO CHIME")
         self.dump_ex_var = tk.StringVar(value=str(config.dump_threshold_ex))
@@ -441,15 +464,12 @@ class SettingsDialog(tk.Toplevel):
         self.sound_var = tk.BooleanVar(value=config.play_high_value_sound)
         r_chk("Play soft chime on GOOD / BIG HIT / Sold items", self.sound_var)
 
-        r_sec("CLIPBOARD, OVERLAY & TRAY")
+        r_sec("CLIPBOARD & OVERLAY")
         self.auto_copy_name_var = tk.BooleanVar(value=config.auto_copy_item_name)
         r_chk("Auto-copy item name on select / Next (for Ctrl+F search)", self.auto_copy_name_var)
 
         self.auto_copy_var = tk.BooleanVar(value=config.auto_copy_price)
         r_chk("Auto-copy suggested price when lookup finishes", self.auto_copy_var)
-
-        self.minimize_tray_var = tk.BooleanVar(value=config.minimize_to_tray)
-        r_chk("Close button minimizes to Windows system tray", self.minimize_tray_var)
 
         self.copy_fmt_var = tk.StringVar(value=config.copy_format)
         r_fld(
@@ -629,6 +649,8 @@ class SettingsDialog(tk.Toplevel):
         self.config.play_high_value_sound = self.sound_var.get()
         self.config.auto_copy_item_name = self.auto_copy_name_var.get()
         self.config.auto_copy_price = self.auto_copy_var.get()
+        self.config.start_with_windows = self.start_with_windows_var.get()
+        self.config.start_minimized_to_tray = self.start_minimized_var.get()
         self.config.minimize_to_tray = self.minimize_tray_var.get()
         self.config.copy_format = self.copy_fmt_var.get()
         self.config.account_name = self.account_var.get().strip()
@@ -644,6 +666,11 @@ class SettingsDialog(tk.Toplevel):
         self.config.auto_check_updates = self.auto_updates_var.get()
         self.config.update_check_interval_hours = update_hrs
         self.config.save()
+        if sys.platform == "win32":
+            set_windows_startup(
+                self.config.start_with_windows,
+                minimized=self.config.start_minimized_to_tray,
+            )
 
         self.parent_app.on_settings_saved()
         self.destroy()
@@ -2377,9 +2404,16 @@ class SoldToast(tk.Toplevel):
 class PoE2CompanionApp:
     """Main Tkinter application supporting Full Queue View and Compact HUD mode."""
 
-    def __init__(self, root: tk.Tk, instance_mutex: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        instance_mutex: Optional[int] = None,
+        start_minimized: bool = False,
+    ) -> None:
         self.root = root
         self._instance_mutex: Optional[int] = instance_mutex
+        if start_minimized and sys.platform == "win32":
+            self.root.withdraw()
         self.config = AppConfig.load()
         self.client = PoE2TradeClient(self.config)
         self._available_update: Optional[UpdateInfo] = None
@@ -3391,7 +3425,7 @@ class PoE2CompanionApp:
             and not popup_open
             and not inspect_open
             and not rates_open
-            and self.root.state() != "iconic"
+            and self.root.state() not in ("iconic", "withdrawn")
         ):
             self._enforce_win32_topmost(True)
         self.root.after(750, self._keep_on_top_tick)
@@ -5970,6 +6004,7 @@ class PoE2CompanionApp:
 
 
 def main() -> None:
+    start_minimized = any(arg in ("--minimized", "-m") for arg in sys.argv[1:])
     mutex_handle: Optional[int] = None
     if sys.platform == "win32":
         set_app_user_model_id(APP_ID)
@@ -5979,7 +6014,11 @@ def main() -> None:
             return
     try:
         root = tk.Tk()
-        PoE2CompanionApp(root, instance_mutex=mutex_handle)
+        PoE2CompanionApp(
+            root,
+            instance_mutex=mutex_handle,
+            start_minimized=start_minimized,
+        )
         root.mainloop()
     finally:
         release_single_instance_mutex(mutex_handle)
