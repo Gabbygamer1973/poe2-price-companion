@@ -10,6 +10,7 @@ from pathlib import Path
 from poe2_companion.rate_history import (
     compute_rate_stats,
     load_league_history,
+    parse_poe_ninja_currency_history,
     record_rate_snapshot,
 )
 
@@ -99,6 +100,31 @@ class TestRateHistory(unittest.TestCase):
         )
         self.assertEqual(len(st_fb.points), 1)
         self.assertEqual(st_fb.current, 20.0)
+
+    def test_parse_poe_ninja_currency_history_reconstructs_sparkline_days(self) -> None:
+        now = datetime(2026, 12, 19, 18, 0, 0)
+        payload = {
+            "core": {"primary": "exalted", "rates": {"divine": 0.005, "chaos": 0.1}},
+            "lines": [
+                {
+                    "id": "divine",
+                    "primaryValue": 220.0,
+                    "sparkline": {"totalChange": 10.0, "data": [None, 0.0, 5.0, 10.0]},
+                },
+                {
+                    "id": "chaos",
+                    "primaryValue": 10.0,
+                    "sparkline": {"totalChange": 0.0, "data": [None, 0.0, 0.0, 0.0]},
+                },
+            ],
+        }
+        snaps = parse_poe_ninja_currency_history(payload, now=now)
+        self.assertEqual(len(snaps), 3)
+        # 220 / 1.10 = 200 baseline -> day -2: 200, day -1: 210, day 0: 220
+        self.assertAlmostEqual(snaps[0]["divine"], 200.0, places=1)
+        self.assertAlmostEqual(snaps[1]["divine"], 210.0, places=1)
+        self.assertAlmostEqual(snaps[2]["divine"], 220.0, places=1)
+        self.assertAlmostEqual(snaps[2]["chaos"], 10.0, places=1)
 
 
 if __name__ == "__main__":

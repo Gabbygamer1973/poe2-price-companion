@@ -398,12 +398,13 @@ def get_value_tier(estimate: PriceEstimate, config: AppConfig) -> Tuple[str, str
     div_rate = float(config.currency_rates.get("divine", 120.0))
     total_ex = estimate.suggested_exalted * max(1, estimate.stack_size)
     big_threshold = min(config.big_hit_ex, div_rate * 0.90) if div_rate > 0 else config.big_hit_ex
+    dump_threshold = max(0.0, float(getattr(config, "dump_threshold_ex", 3.0)))
 
     if total_ex >= big_threshold and total_ex > 0:
         return ("BIG HIT", "#f7dc9c", "#3b2f16")
     if total_ex >= config.high_value_ex and total_ex > 0:
         return ("GOOD", "#34d399", "#123426")
-    if total_ex <= 1.5 and total_ex > 0:
+    if total_ex <= dump_threshold and total_ex > 0:
         return ("DUMP", "#8793ac", "#1b2130")
     return ("MID", "#60a5fa", "#172742")
 

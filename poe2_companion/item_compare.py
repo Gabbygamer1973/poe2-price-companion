@@ -52,6 +52,7 @@ class ItemCardData:
     properties: List[str] = field(default_factory=list)
     requirements: List[str] = field(default_factory=list)
     mod_groups: Dict[str, List[str]] = field(default_factory=dict)
+    crafting_summary: str = ""
     missing_details_hint: str = ""
 
     @property
@@ -116,6 +117,7 @@ def build_card_from_parsed_item(
         properties=props,
         requirements=reqs,
         mod_groups=groups,
+        crafting_summary=item.open_affix_summary,
     )
 
 

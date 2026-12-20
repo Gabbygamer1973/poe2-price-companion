@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from . import __version__
 from .config import RATE_HISTORY_PATH
 
 MAX_POINTS_PER_LEAGUE = 1000
@@ -110,6 +114,137 @@ def record_rate_snapshot(
     data["leagues"][league_key] = rows
     _save_raw_history(data, path)
     return entry
+
+
+def parse_poe_ninja_currency_history(
+    payload: Dict[str, Any],
+    *,
+    now: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Reconstruct up to 7 days of daily (divine, chaos, annul) snapshots in Exalted from poe.ninja."""
+    if not isinstance(payload, dict):
+        return []
+    core = payload.get("core") or {}
+    primary = str(core.get("primary") or "exalted").lower()
+    core_rates = core.get("rates") or {}
+
+    # Convert primaryValue into Exalted Orbs
+    primary_to_ex = 1.0
+    if primary != "exalted":
+        ex_per_primary = core_rates.get("exalted")
+        if isinstance(ex_per_primary, (int, float)) and ex_per_primary > 0:
+            primary_to_ex = float(ex_per_primary)
+        else:
+            return []
+
+    lines = payload.get("lines")
+    if not isinstance(lines, list):
+        return []
+
+    ref_now = (now or datetime.now()).replace(minute=0, second=0, microsecond=0)
+    by_day_offset: Dict[int, Dict[str, float]] = {}
+
+    for row in lines:
+        if not isinstance(row, dict):
+            continue
+        cid = str(row.get("id") or "").lower().strip()
+        if cid not in ("divine", "chaos", "annul"):
+            continue
+        pval = row.get("primaryValue")
+        if not isinstance(pval, (int, float)) or pval <= 0:
+            continue
+        curr_ex = float(pval) * primary_to_ex
+
+        spark = row.get("sparkline") or {}
+        sdata = spark.get("data") if isinstance(spark, dict) else None
+        if isinstance(sdata, list) and sdata:
+            # Find last non-null percentage to anchor baseline
+            last_pct: Optional[float] = None
+            for v in reversed(sdata):
+                if isinstance(v, (int, float)):
+                    last_pct = float(v)
+                    break
+            denom = 1.0 + (last_pct / 100.0) if last_pct is not None else 1.0
+            if denom <= 0.01:
+                denom = 1.0
+            baseline = curr_ex / denom
+            n = len(sdata)
+            for idx, pct in enumerate(sdata):
+                if not isinstance(pct, (int, float)):
+                    continue
+                val = baseline * (1.0 + float(pct) / 100.0)
+                if val > 0:
+                    days_ago = n - 1 - idx
+                    by_day_offset.setdefault(days_ago, {})[cid] = round(val, 3)
+        else:
+            by_day_offset.setdefault(0, {})[cid] = round(curr_ex, 3)
+
+    snapshots: List[Dict[str, Any]] = []
+    for days_ago in sorted(by_day_offset.keys(), reverse=True):
+        day_dt = ref_now - timedelta(days=days_ago)
+        snap: Dict[str, Any] = {"ts": day_dt.isoformat(timespec="seconds"), "source": "poe.ninja"}
+        snap.update(by_day_offset[days_ago])
+        snapshots.append(snap)
+    return snapshots
+
+
+def backfill_league_history_from_poe_ninja(
+    league: str,
+    *,
+    path: Path = RATE_HISTORY_PATH,
+    timeout: float = 10.0,
+) -> int:
+    """Fetch 7-day currency sparkline history from poe.ninja and merge older days into local history.
+
+    Returns the number of historical snapshots added (0 on failure or if already populated).
+    """
+    league_key = (league or "Standard").strip() or "Standard"
+    url = (
+        "https://poe.ninja/poe2/api/economy/exchange/current/overview?"
+        + urllib.parse.urlencode({"league": league_key, "type": "Currency"})
+    )
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": f"poe2-price-companion/{__version__} (local-desktop-tool)",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return 0
+
+    incoming = parse_poe_ninja_currency_history(payload)
+    if not incoming:
+        return 0
+
+    data = _load_raw_history(path)
+    existing: List[Dict[str, Any]] = list(data["leagues"].get(league_key, []))
+
+    # Keep all local snapshots intact; only insert poe.ninja daily points on days not already covered
+    covered_days = set()
+    for row in existing:
+        ts_str = str(row.get("ts") or "")
+        if len(ts_str) >= 10:
+            covered_days.add(ts_str[:10])
+
+    added = 0
+    for snap in incoming:
+        day_key = str(snap.get("ts") or "")[:10]
+        if day_key and day_key not in covered_days:
+            existing.append(snap)
+            covered_days.add(day_key)
+            added += 1
+
+    if added > 0:
+        existing.sort(key=lambda r: str(r.get("ts") or ""))
+        if len(existing) > MAX_POINTS_PER_LEAGUE:
+            existing = existing[-MAX_POINTS_PER_LEAGUE:]
+        data["leagues"][league_key] = existing
+        _save_raw_history(data, path)
+    return added
 
 
 def load_league_history(

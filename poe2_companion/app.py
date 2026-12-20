@@ -10,7 +10,7 @@ import threading
 import tkinter as tk
 import webbrowser
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
@@ -33,6 +33,7 @@ from .clipboard_win import (
     write_clipboard_text,
 )
 from .config import RESOURCE_DIR, AppConfig
+from .hotkeys_win import GlobalHotkeyManager
 from .item_compare import (
     MOD_GROUP_ORDER,
     ItemCardData,
@@ -53,10 +54,12 @@ from .pricing import (
 from .rate_history import (
     PAIR_OPTIONS,
     RatePoint,
+    backfill_league_history_from_poe_ninja,
     compute_rate_stats,
     load_league_history,
     record_rate_snapshot,
 )
+from .tray_win import SystemTrayIcon
 from .storage import (
     diff_and_save_listings_snapshot,
     load_listings_snapshot,
@@ -411,8 +414,24 @@ class SettingsDialog(tk.Toplevel):
         self.annul_rate_var = tk.StringVar(value=str(config.currency_rates.get("annul", 15.0)))
         l_fld("1 Orb of Annulment =", self._entry(left_col, self.annul_rate_var))
 
+        l_sec("GLOBAL HOTKEYS (IN-GAME OVERLAY)")
+        self.hotkeys_enabled_var = tk.BooleanVar(value=config.enable_global_hotkeys)
+        l_chk("Enable global hotkeys (controls companion only)", self.hotkeys_enabled_var)
+
+        self.hk_hud_var = tk.StringVar(value=config.hotkey_toggle_hud)
+        l_fld("Toggle HUD / Show:", self._entry(left_col, self.hk_hud_var))
+
+        self.hk_done_var = tk.StringVar(value=config.hotkey_done_next)
+        l_fld("Done ✓ & Copy Next:", self._entry(left_col, self.hk_done_var))
+
+        self.hk_copy_var = tk.StringVar(value=config.hotkey_copy_price)
+        l_fld("Copy Suggested Price:", self._entry(left_col, self.hk_copy_var))
+
         # RIGHT COLUMN: Value Tiers, Clipboard & My Listings Session
         r_sec("VALUE TIERS & AUDIO CHIME")
+        self.dump_ex_var = tk.StringVar(value=str(config.dump_threshold_ex))
+        r_fld("DUMP threshold (ex):", self._entry(right_col, self.dump_ex_var))
+
         self.good_ex_var = tk.StringVar(value=str(config.high_value_ex))
         r_fld("GOOD threshold (ex):", self._entry(right_col, self.good_ex_var))
 
@@ -420,14 +439,17 @@ class SettingsDialog(tk.Toplevel):
         r_fld("BIG HIT threshold (ex):", self._entry(right_col, self.bighit_ex_var))
 
         self.sound_var = tk.BooleanVar(value=config.play_high_value_sound)
-        r_chk("Play soft chime on GOOD / BIG HIT items", self.sound_var)
+        r_chk("Play soft chime on GOOD / BIG HIT / Sold items", self.sound_var)
 
-        r_sec("CLIPBOARD & OVERLAY")
+        r_sec("CLIPBOARD, OVERLAY & TRAY")
         self.auto_copy_name_var = tk.BooleanVar(value=config.auto_copy_item_name)
         r_chk("Auto-copy item name on select / Next (for Ctrl+F search)", self.auto_copy_name_var)
 
         self.auto_copy_var = tk.BooleanVar(value=config.auto_copy_price)
         r_chk("Auto-copy suggested price when lookup finishes", self.auto_copy_var)
+
+        self.minimize_tray_var = tk.BooleanVar(value=config.minimize_to_tray)
+        r_chk("Close button minimizes to Windows system tray", self.minimize_tray_var)
 
         self.copy_fmt_var = tk.StringVar(value=config.copy_format)
         r_fld(
@@ -447,6 +469,12 @@ class SettingsDialog(tk.Toplevel):
 
         self.stale_hours_var = tk.StringVar(value=str(config.stale_hours))
         r_fld("Stale listing alert (hrs):", self._entry(right_col, self.stale_hours_var))
+
+        self.auto_refresh_listings_var = tk.BooleanVar(value=config.auto_refresh_listings)
+        r_chk("Auto-refresh My Listings for live Sold! alerts", self.auto_refresh_listings_var)
+
+        self.listings_refresh_min_var = tk.StringVar(value=str(config.listings_refresh_minutes))
+        r_fld("Listings check every (min):", self._entry(right_col, self.listings_refresh_min_var))
 
         self.poesessid_var = tk.StringVar(value=config.poesessid)
         sess_row = tk.Frame(right_col, bg=COLORS["bg"])
@@ -566,9 +594,11 @@ class SettingsDialog(tk.Toplevel):
             div_rate = max(1.0, float(self.div_rate_var.get().strip()))
             chaos_rate = max(0.05, float(self.chaos_rate_var.get().strip()))
             annul_rate = max(0.1, float(self.annul_rate_var.get().strip()))
-            good_ex = max(1.0, float(self.good_ex_var.get().strip()))
+            dump_ex = max(0.0, float(self.dump_ex_var.get().strip()))
+            good_ex = max(dump_ex + 1.0, float(self.good_ex_var.get().strip()))
             bighit_ex = max(good_ex, float(self.bighit_ex_var.get().strip()))
             stale_hrs = max(1, min(720, int(self.stale_hours_var.get().strip())))
+            listings_min = max(5, min(240, int(self.listings_refresh_min_var.get().strip())))
             update_hrs = max(1, min(168, int(self.update_interval_var.get().strip())))
         except ValueError:
             messagebox.showerror("Invalid Number", "Please enter valid numeric values.", parent=self)
@@ -593,16 +623,24 @@ class SettingsDialog(tk.Toplevel):
         self.config.currency_rates["divine"] = div_rate
         self.config.currency_rates["chaos"] = chaos_rate
         self.config.currency_rates["annul"] = annul_rate
+        self.config.dump_threshold_ex = dump_ex
         self.config.high_value_ex = good_ex
         self.config.big_hit_ex = bighit_ex
         self.config.play_high_value_sound = self.sound_var.get()
         self.config.auto_copy_item_name = self.auto_copy_name_var.get()
         self.config.auto_copy_price = self.auto_copy_var.get()
+        self.config.minimize_to_tray = self.minimize_tray_var.get()
         self.config.copy_format = self.copy_fmt_var.get()
         self.config.account_name = self.account_var.get().strip()
         self.config.stale_hours = stale_hrs
+        self.config.auto_refresh_listings = self.auto_refresh_listings_var.get()
+        self.config.listings_refresh_minutes = listings_min
         raw_sess = self.poesessid_var.get().strip()
         self.config.poesessid = extract_poesessid(raw_sess) or raw_sess
+        self.config.enable_global_hotkeys = self.hotkeys_enabled_var.get()
+        self.config.hotkey_toggle_hud = self.hk_hud_var.get().strip()
+        self.config.hotkey_done_next = self.hk_done_var.get().strip()
+        self.config.hotkey_copy_price = self.hk_copy_var.get().strip()
         self.config.auto_check_updates = self.auto_updates_var.get()
         self.config.update_check_interval_hours = update_hrs
         self.config.save()
@@ -1534,6 +1572,19 @@ class ItemInspectDialog(tk.Toplevel):
             font=("Segoe UI", 8),
         ).pack(side="left")
 
+        if card.crafting_summary:
+            craft_fg = COLORS["green"] if "Open" in card.crafting_summary else COLORS["muted"]
+            craft_bg = "#123426" if "Open" in card.crafting_summary else COLORS["card"]
+            tk.Label(
+                meta_row,
+                text=card.crafting_summary,
+                bg=craft_bg,
+                fg=craft_fg,
+                font=("Segoe UI Semibold", 7),
+                padx=5,
+                pady=1,
+            ).pack(side="right", padx=(6, 0))
+
         if (
             mod_diffs is not None
             and card.item_level is not None
@@ -1875,6 +1926,19 @@ class RateHistoryDialog(tk.Toplevel):
         self._center_near_parent()
         self._bring_above_parent()
         self._redraw()
+        self._maybe_backfill_history()
+
+    def _maybe_backfill_history(self) -> None:
+        league = self.parent_app.config.league or "Standard"
+        if len(load_league_history(league)) >= 4:
+            return
+
+        def _worker() -> None:
+            added = backfill_league_history_from_poe_ninja(league)
+            if added > 0 and self.winfo_exists():
+                self.after(0, self._redraw)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _center_near_parent(self) -> None:
         self.update_idletasks()
@@ -2191,6 +2255,87 @@ class RateHistoryDialog(tk.Toplevel):
             self._redraw()
 
 
+class SoldToast(tk.Toplevel):
+    """Non-focus-stealing bottom-right dark notification toast when listed items sell."""
+
+    def __init__(self, parent: "PoE2CompanionApp", sold_items: List[Dict[str, Any]]) -> None:
+        super().__init__(parent.root)
+        self.withdraw()
+        self.overrideredirect(True)
+        self.configure(bg=COLORS["gold"])
+        self.attributes("-topmost", True)
+
+        body = tk.Frame(self, bg=COLORS["panel"], padx=14, pady=10)
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+
+        count = len(sold_items)
+        hdr = f"💰 {count} Item{'s' if count != 1 else ''} Sold!"
+        tk.Label(
+            body,
+            text=hdr,
+            bg=COLORS["panel"],
+            fg=COLORS["gold_bright"],
+            font=("Segoe UI Semibold", 10),
+            anchor="w",
+        ).pack(fill="x")
+
+        for row in sold_items[:3]:
+            amt = float(row.get("amount", 0.0) or 0.0)
+            amt_s = int(amt) if amt.is_integer() else round(amt, 2)
+            cur = str(row.get("currency", ""))
+            price_s = f"{amt_s} {cur}" if amt > 0 and cur else ""
+            name_s = str(row.get("display_name", "Item"))
+            line = f"• {name_s}" + (f" — {price_s}" if price_s else "")
+            tk.Label(
+                body,
+                text=line,
+                bg=COLORS["panel"],
+                fg=COLORS["green"],
+                font=("Segoe UI", 8),
+                anchor="w",
+                wraplength=300,
+                justify="left",
+            ).pack(fill="x", pady=(2, 0))
+        if count > 3:
+            tk.Label(
+                body,
+                text=f"+ {count - 3} more in My Listings → Recently Sold",
+                bg=COLORS["panel"],
+                fg=COLORS["muted"],
+                font=("Segoe UI", 8),
+                anchor="w",
+            ).pack(fill="x", pady=(2, 0))
+
+        self.bind("<Button-1>", lambda _e: self.destroy())
+        body.bind("<Button-1>", lambda _e: self.destroy())
+
+        self.update_idletasks()
+        w = max(270, self.winfo_reqwidth())
+        h = self.winfo_reqheight()
+        area = None
+        if sys.platform == "win32":
+            try:
+                area = get_monitor_work_area(parent.root.winfo_id())
+            except Exception:
+                area = None
+        if area:
+            _l, _t, right, bottom = area
+        else:
+            right = parent.root.winfo_screenwidth()
+            bottom = parent.root.winfo_screenheight()
+        x = right - w - 18
+        y = bottom - h - 18
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.deiconify()
+        self.update_idletasks()
+        if sys.platform == "win32":
+            try:
+                set_window_topmost(self.winfo_id(), True)
+            except Exception:
+                pass
+        self.after(6500, lambda: self.destroy() if self.winfo_exists() else None)
+
+
 class PoE2CompanionApp:
     """Main Tkinter application supporting Full Queue View and Compact HUD mode."""
 
@@ -2203,6 +2348,11 @@ class PoE2CompanionApp:
         self._checking_updates: bool = False
         self._update_check_after_id: Optional[str] = None
         self._rate_sync_after_id: Optional[str] = None
+        self._listings_refresh_after_id: Optional[str] = None
+        self._hotkey_manager = GlobalHotkeyManager()
+        self._tray_icon: Optional[SystemTrayIcon] = None
+        self._sold_timeframe: str = "All"  # Today | 7d | All
+        self._sold_tf_btns: Dict[str, tk.Button] = {}
         self._inspect_dialog: Optional[ItemInspectDialog] = None
         self._rate_history_dialog: Optional[RateHistoryDialog] = None
         self._context_popup: Optional[tk.Toplevel] = None
@@ -2271,6 +2421,10 @@ class PoE2CompanionApp:
         self._keep_on_top_tick()
         self._schedule_periodic_update_check(initial=True)
         self._schedule_periodic_rate_sync()
+        self._schedule_periodic_listings_refresh()
+        self._apply_global_hotkeys()
+        self._poll_hotkeys()
+        self._start_system_tray()
 
     def _setup_window(self) -> None:
         self.root.title(APP_NAME)
@@ -2641,6 +2795,7 @@ class PoE2CompanionApp:
         self.q_recheck_btn.pack(side="left", padx=(0, 6))
         self.q_remove_btn = self._small_btn(q_actions, "Remove", self._remove_selected)
         self.q_remove_btn.pack(side="left", padx=(0, 6))
+        self._small_btn(q_actions, "Clear Dump", self._clear_dump_items).pack(side="left", padx=(0, 6))
         self._small_btn(q_actions, "Clear", self._clear_queue).pack(side="left", padx=(0, 6))
         self.q_export_btn = self._small_btn(q_actions, "Export CSV", self._export_csv)
         self.q_export_btn.pack(side="right")
@@ -2679,15 +2834,28 @@ class PoE2CompanionApp:
         self.insp_name_lbl.pack(fill="x")
         self.insp_name_lbl.bind("<Button-1>", lambda _e: self._copy_selected_name())
 
+        meta_bar = tk.Frame(self.insp_card, bg=COLORS["panel"])
+        meta_bar.pack(fill="x", pady=(3, 10))
         self.insp_meta_lbl = tk.Label(
-            self.insp_card,
+            meta_bar,
             text="Copy any item in Path of Exile 2 with Ctrl+C to appraise it.",
             bg=COLORS["panel"],
             fg=COLORS["muted"],
             font=("Segoe UI", 8),
             anchor="w",
         )
-        self.insp_meta_lbl.pack(fill="x", pady=(3, 12))
+        self.insp_meta_lbl.pack(side="left", fill="x", expand=True)
+
+        self.insp_craft_lbl = tk.Label(
+            meta_bar,
+            text="",
+            bg=COLORS["panel"],
+            fg=COLORS["green"],
+            font=("Segoe UI Semibold", 7),
+            padx=6,
+            pady=1,
+        )
+        self.insp_craft_lbl.pack(side="right")
 
         # Modern Price Callout Card with top gold hairline
         price_shell = tk.Frame(
@@ -2745,6 +2913,20 @@ class PoE2CompanionApp:
             anchor="w",
         )
         self.insp_conv_lbl.pack(fill="x", pady=(2, 0))
+
+        # Mini Price-Cluster Distribution Bar (outliers vs cluster vs suggested)
+        self.price_cluster_canvas = tk.Canvas(
+            price_box,
+            bg=COLORS["panel"],
+            height=22,
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+        )
+        self.price_cluster_canvas.pack(fill="x", pady=(4, 2))
+        self.price_cluster_canvas.bind(
+            "<Configure>",
+            lambda _e: self._render_price_cluster(self._current_entry()),
+        )
 
         self.insp_range_lbl = tk.Label(
             price_box,
@@ -3428,12 +3610,6 @@ class PoE2CompanionApp:
             except tk.TclError:
                 pass
             self._update_check_after_id = None
-        if self._rate_sync_after_id is not None:
-            try:
-                self.root.after_cancel(self._rate_sync_after_id)
-            except tk.TclError:
-                pass
-            self._rate_sync_after_id = None
 
         if not self.config.auto_check_updates:
             return
@@ -3527,6 +3703,10 @@ class PoE2CompanionApp:
         self._capture_full_window_size()
         self._save_queue()
         self.config.save()
+        self._hotkey_manager.unregister_all()
+        if self._tray_icon is not None:
+            self._tray_icon.stop()
+            self._tray_icon = None
         if self._instance_mutex is not None:
             release_single_instance_mutex(self._instance_mutex)
             self._instance_mutex = None
@@ -3689,8 +3869,28 @@ class PoE2CompanionApp:
         self._set_status(f"Connected to poe2trade — active league: {self.config.league}")
         if not load_league_history(self.config.league):
             record_rate_snapshot(self.config.league, self.config.currency_rates)
+        self._backfill_rate_history_async(self.config.league)
         if self.config.auto_sync_rates:
             self._sync_currency_rates_async(manual=False)
+
+    def _backfill_rate_history_async(self, league: str) -> None:
+        if len(load_league_history(league)) >= 4:
+            return
+
+        def _worker() -> None:
+            added = backfill_league_history_from_poe_ninja(league)
+            if added > 0:
+                self.root.after(0, self._on_history_backfilled)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_history_backfilled(self) -> None:
+        if self._rate_history_dialog is not None:
+            try:
+                if self._rate_history_dialog.winfo_exists():
+                    self._rate_history_dialog._redraw()
+            except tk.TclError:
+                pass
 
     def _open_rate_history(self) -> None:
         if self._rate_history_dialog is not None:
@@ -4007,6 +4207,25 @@ class PoE2CompanionApp:
         )
         self.sold_summary_lbl.pack(side="right")
 
+        make_button(
+            sold_hdr,
+            "Export CSV",
+            self._export_sold_csv,
+            variant="ghost",
+            size="sm",
+        ).pack(side="right", padx=(6, 8))
+
+        for tf in ("All", "7d", "Today"):
+            btn = make_button(
+                sold_hdr,
+                tf,
+                lambda t=tf: self._set_sold_timeframe(t),
+                variant="primary" if tf == self._sold_timeframe else "ghost",
+                size="sm",
+            )
+            btn.pack(side="right", padx=(0, 4))
+            self._sold_tf_btns[tf] = btn
+
         self.sold_wrap = tk.Frame(
             self.listings_tab_frame,
             bg=COLORS["panel"],
@@ -4191,6 +4410,10 @@ class PoE2CompanionApp:
                     winsound.MessageBeep(winsound.MB_ICONASTERISK)
                 except Exception:
                     pass
+            try:
+                SoldToast(self, newly_sold)
+            except tk.TclError:
+                pass
         self.my_listings_summary_lbl.configure(
             text=summary,
             fg=COLORS["green"] if newly_sold else COLORS["gold"],
@@ -4200,13 +4423,50 @@ class PoE2CompanionApp:
             + (f" — {len(newly_sold)} sold since last check!" if newly_sold else "")
         )
 
+    def _set_sold_timeframe(self, tf: str) -> None:
+        self._sold_timeframe = tf
+        for key, btn in self._sold_tf_btns.items():
+            if key == tf:
+                bg, hbg, fg, border = COLORS["gold"], COLORS["gold_hover"], "#0d1016", COLORS["gold"]
+            else:
+                bg, hbg, fg, border = COLORS["panel"], COLORS["card"], COLORS["text"], COLORS["border"]
+            btn._normal_bg = bg  # type: ignore[attr-defined]
+            btn._hover_bg = hbg  # type: ignore[attr-defined]
+            btn.configure(bg=bg, activebackground=hbg, fg=fg, highlightbackground=border)
+        self._render_sold_history()
+
+    def _filtered_sold_history(self) -> List[Dict[str, object]]:
+        if self._sold_timeframe == "All":
+            return list(self.sold_history)
+        now_dt = datetime.now()
+        if self._sold_timeframe == "Today":
+            cutoff = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        else:  # 7d
+            cutoff = now_dt - timedelta(days=7)
+
+        filtered: List[Dict[str, object]] = []
+        for row in self.sold_history:
+            iso = str(row.get("sold_at_iso") or "")
+            if not iso:
+                # Legacy entries without full ISO timestamp count toward Today/7d if from current session
+                filtered.append(row)
+                continue
+            try:
+                dt = datetime.fromisoformat(iso)
+                if dt >= cutoff:
+                    filtered.append(row)
+            except ValueError:
+                filtered.append(row)
+        return filtered
+
     def _render_sold_history(self) -> None:
         if not hasattr(self, "sold_tree"):
             return
         for iid in self.sold_tree.get_children():
             self.sold_tree.delete(iid)
+        rows = self._filtered_sold_history()
         total_ex = 0.0
-        for row in self.sold_history:
+        for row in rows:
             amt = float(row.get("amount", 0.0) or 0.0)
             cur = str(row.get("currency", ""))
             rate = float(self.config.currency_rates.get(cur.lower(), 0.0))
@@ -4225,12 +4485,73 @@ class PoE2CompanionApp:
                 tags=("sold_row",),
             )
         div_r = float(self.config.currency_rates.get("divine", 120.0))
-        if self.sold_history:
+        if rows:
             self.sold_summary_lbl.configure(
-                text=f"{len(self.sold_history)} sold  ·  Est. ~{format_compact_ex(total_ex, div_r)}"
+                text=f"{self._sold_timeframe}: {len(rows)} sold  ·  Est. ~{format_compact_ex(total_ex, div_r)}"
             )
+        elif self.sold_history:
+            self.sold_summary_lbl.configure(text=f"No sales in {self._sold_timeframe} window")
         else:
             self.sold_summary_lbl.configure(text="No sold items detected yet (refresh again later)")
+
+    def _export_sold_csv(self) -> None:
+        rows = self._filtered_sold_history()
+        if not rows:
+            self._set_status("No sold items to export.")
+            return
+        self._modal_open = True
+        self._enforce_win32_topmost(False)
+        try:
+            path_str = filedialog.asksaveasfilename(
+                parent=self.root,
+                title="Export Sold Listings History",
+                defaultextension=".csv",
+                initialfile=f"poe2_sold_history_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+                filetypes=[("CSV files", "*.csv")],
+            )
+        finally:
+            self._modal_open = False
+            if self.config.compact_mode or self.config.always_on_top:
+                self._enforce_win32_topmost(True)
+        if not path_str:
+            return
+        with Path(path_str).open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["Item", "Amount", "Currency", "Stash Tab", "Detected At", "Sold Timestamp"])
+            for r in rows:
+                writer.writerow(
+                    [
+                        r.get("display_name", ""),
+                        r.get("amount", ""),
+                        r.get("currency", ""),
+                        r.get("stash_name", ""),
+                        r.get("detected_at", ""),
+                        r.get("sold_at_iso", ""),
+                    ]
+                )
+        self._set_status(f"Exported {len(rows)} sold items to {Path(path_str).name}")
+
+    def _schedule_periodic_listings_refresh(self) -> None:
+        if self._listings_refresh_after_id is not None:
+            try:
+                self.root.after_cancel(self._listings_refresh_after_id)
+            except tk.TclError:
+                pass
+            self._listings_refresh_after_id = None
+        if not self.config.auto_refresh_listings:
+            return
+        mins = max(5, min(240, int(getattr(self.config, "listings_refresh_minutes", 15) or 15)))
+        self._listings_refresh_after_id = self.root.after(
+            mins * 60 * 1000, self._periodic_listings_refresh_tick
+        )
+
+    def _periodic_listings_refresh_tick(self) -> None:
+        self._listings_refresh_after_id = None
+        if not self.config.auto_refresh_listings:
+            return
+        if (self.config.account_name or self.config.poesessid) and not self._refreshing_listings:
+            self._refresh_my_listings_async()
+        self._schedule_periodic_listings_refresh()
 
     def _clear_sold_history(self) -> None:
         self.sold_history = []
@@ -4909,6 +5230,14 @@ class PoE2CompanionApp:
             meta_parts.append("Corrupted")
         self.insp_meta_lbl.configure(text=" • ".join(meta_parts))
 
+        craft_summary = item.open_affix_summary
+        if craft_summary:
+            craft_fg = COLORS["green"] if "Open" in craft_summary else COLORS["muted"]
+            craft_bg = "#123426" if "Open" in craft_summary else COLORS["card"]
+            self.insp_craft_lbl.configure(text=craft_summary, fg=craft_fg, bg=craft_bg)
+        else:
+            self.insp_craft_lbl.configure(text="", bg=COLORS["panel"])
+
         if entry.status == "Searching":
             self.insp_price_lbl.configure(text="Searching...", fg=COLORS["amber"])
             self.insp_conf_lbl.configure(text="", bg=COLORS["card"])
@@ -4969,7 +5298,15 @@ class PoE2CompanionApp:
             for idx, mod in enumerate(item.mods):
                 var = tk.BooleanVar(value=mod.enabled)
                 self._mod_vars.append((idx, var))
-                tag_suffix = f" [{mod.kind}]" if mod.kind != "explicit" else ""
+                tags: List[str] = []
+                if mod.affix_slot:
+                    slot_lbl = "P" if mod.affix_slot == "prefix" else "S"
+                    tags.append(f"{slot_lbl} {mod.tier}".strip())
+                elif mod.tier:
+                    tags.append(mod.tier)
+                if mod.kind != "explicit":
+                    tags.append(mod.kind)
+                tag_suffix = f" [{' · '.join(tags)}]" if tags else ""
                 cb = tk.Checkbutton(
                     self.mods_inner,
                     text=f"{mod.text}{tag_suffix}",
@@ -4996,6 +5333,90 @@ class PoE2CompanionApp:
             self._populate_comps_tree(entry.search_result.listings)
         else:
             self._populate_comps_tree([])
+        self._render_price_cluster(entry)
+
+    def _render_price_cluster(self, entry: Optional[QueueEntry]) -> None:
+        """Draw a compact horizontal scatter of comparable prices vs outliers and suggested price."""
+        if not hasattr(self, "price_cluster_canvas"):
+            return
+        c = self.price_cluster_canvas
+        c.delete("all")
+        w = max(120, c.winfo_width())
+        h = max(18, c.winfo_height())
+
+        if not entry or not entry.estimate or not entry.search_result or not entry.search_result.listings:
+            c.create_text(
+                w / 2,
+                h / 2,
+                text="Price cluster appears once comparable listings load",
+                fill=COLORS["muted"],
+                font=("Segoe UI", 7),
+            )
+            return
+
+        rates = self.config.currency_rates
+        vals: List[float] = []
+        seen_accts = set()
+        for listing in entry.search_result.listings:
+            acct = listing.account_name.lower()
+            if acct != "unknown" and acct in seen_accts:
+                continue
+            seen_accts.add(acct)
+            rate = float(rates.get(listing.currency.lower(), 0.0) or 0.0)
+            if rate > 0 and listing.amount > 0:
+                vals.append(listing.amount * rate)
+
+        if len(vals) < 2:
+            c.create_text(
+                w / 2,
+                h / 2,
+                text=f"{len(vals)} comparable listing",
+                fill=COLORS["muted"],
+                font=("Segoe UI", 7),
+            )
+            return
+
+        vals.sort()
+        skip = self.config.skip_outliers if len(vals) >= 4 else 0
+        suggested_ex = entry.estimate.suggested_exalted
+        all_pts = vals + ([suggested_ex] if suggested_ex > 0 else [])
+        vmin, vmax = min(all_pts), max(all_pts)
+        span = max(1e-6, vmax - vmin)
+
+        pad_x = 12
+        usable_w = max(40, w - pad_x * 2)
+        cy = h / 2
+
+        def _x(v: float) -> float:
+            return pad_x + usable_w * ((v - vmin) / span)
+
+        # Baseline track
+        c.create_line(pad_x, cy, pad_x + usable_w, cy, fill=COLORS["border_bright"], width=1)
+
+        # Shaded market cluster band (min_exalted .. max_exalted from estimate)
+        if entry.estimate.min_exalted > 0 and entry.estimate.max_exalted >= entry.estimate.min_exalted:
+            bx0 = _x(entry.estimate.min_exalted)
+            bx1 = _x(entry.estimate.max_exalted)
+            c.create_rectangle(bx0, cy - 5, max(bx0 + 2, bx1), cy + 5, fill="#1a2c4a", outline="")
+
+        # Comparable dots (red for skipped outliers, blue for cluster comps)
+        for i, v in enumerate(vals):
+            px = _x(v)
+            if i < skip:
+                c.create_oval(px - 3, cy - 3, px + 3, cy + 3, fill=COLORS["panel"], outline=COLORS["red"], width=1.5)
+            else:
+                c.create_oval(px - 3, cy - 3, px + 3, cy + 3, fill=COLORS["accent"], outline=COLORS["panel"], width=1)
+
+        # Suggested price gold diamond marker
+        if suggested_ex > 0:
+            sx = _x(suggested_ex)
+            c.create_line(sx, 2, sx, h - 2, fill=COLORS["gold"], width=1)
+            c.create_polygon(
+                sx, cy - 5, sx + 5, cy, sx, cy + 5, sx - 5, cy,
+                fill=COLORS["gold_bright"],
+                outline="#0d1016",
+                width=1,
+            )
 
     def _render_hud(self, entry: QueueEntry) -> None:
         rcolor = RARITY_COLORS.get(entry.item.rarity.lower(), COLORS["text"])
@@ -5246,6 +5667,43 @@ class PoE2CompanionApp:
         if len(removed_ids) > 1:
             self._set_status(f"Removed {len(removed_ids)} selected items from queue.")
 
+    def _clear_dump_items(self) -> None:
+        """Remove all priced DUMP-tier items from the queue in one click (dump-tab triage)."""
+        dump_entries = [
+            e
+            for e in self.entries
+            if e.estimate is not None and get_value_tier(e.estimate, self.config)[0] == "DUMP"
+        ]
+        if not dump_entries:
+            self._set_status(f"No DUMP items (≤ {self.config.dump_threshold_ex:g} ex) in the queue.")
+            return
+        for entry in dump_entries:
+            iid = str(entry.entry_id)
+            if self.queue_tree.exists(iid):
+                self.queue_tree.delete(iid)
+            self.entries.remove(entry)
+            self.entries_by_id.pop(entry.entry_id, None)
+        self._selected_entry_id = None
+        if self.entries:
+            self._select_entry(self.entries[0].entry_id)
+        else:
+            self.insp_name_lbl.configure(text="Queue cleared", fg=COLORS["gold"])
+            self.insp_meta_lbl.configure(text="Only non-dump hits remain.")
+            self.insp_craft_lbl.configure(text="", bg=COLORS["panel"])
+            self.insp_price_lbl.configure(text="—", fg=COLORS["gold_bright"])
+            self.insp_conf_lbl.configure(text="", bg=COLORS["card"])
+            self.insp_tier_lbl.configure(text="", bg=COLORS["card"])
+            self.insp_conv_lbl.configure(text="")
+            self.insp_range_lbl.configure(text="")
+            self._populate_comps_tree([])
+            self._render_price_cluster(None)
+            self._refresh_selection_ui()
+        self._update_totals()
+        self._save_queue()
+        self._set_status(
+            f"Cleared {len(dump_entries)} DUMP item(s) (≤ {self.config.dump_threshold_ex:g} ex)."
+        )
+
     def _clear_queue(self) -> None:
         if not self.entries:
             return
@@ -5278,8 +5736,78 @@ class PoE2CompanionApp:
         self._refresh_rates_badge()
         self._schedule_periodic_update_check(initial=False)
         self._schedule_periodic_rate_sync()
+        self._schedule_periodic_listings_refresh()
+        self._apply_global_hotkeys()
         record_rate_snapshot(self.config.league, self.config.currency_rates)
         self.recalculate_all_estimates(quiet=False)
+
+    def _apply_global_hotkeys(self) -> None:
+        if not self.config.enable_global_hotkeys:
+            self._hotkey_manager.unregister_all()
+            return
+        self._hotkey_manager.register_all(
+            {
+                "toggle_hud": self.config.hotkey_toggle_hud,
+                "done_next": self.config.hotkey_done_next,
+                "copy_price": self.config.hotkey_copy_price,
+            }
+        )
+
+    def _poll_hotkeys(self) -> None:
+        try:
+            for action in self._hotkey_manager.poll():
+                self._handle_hotkey_action(action)
+        except Exception:
+            pass
+        self.root.after(100, self._poll_hotkeys)
+
+    def _handle_hotkey_action(self, action: str) -> None:
+        if action == "toggle_hud":
+            if self.root.state() in ("withdrawn", "iconic"):
+                self._restore_from_tray()
+            else:
+                self._apply_view_mode(not self.config.compact_mode)
+        elif action == "done_next":
+            self._mark_done_and_next()
+        elif action == "copy_price":
+            self._copy_selected_price("number")
+
+    def _start_system_tray(self) -> None:
+        if sys.platform != "win32":
+            return
+        icon_path = RESOURCE_DIR / "assets" / "poe2_companion.ico"
+        self._tray_icon = SystemTrayIcon(
+            tooltip=f"{APP_NAME} v{__version__}",
+            icon_path=icon_path if icon_path.exists() else None,
+            on_action=lambda act: self.root.after(0, self._on_tray_action, act),
+            is_watching_cb=lambda: self._watching,
+        )
+        self._tray_icon.start()
+
+    def _restore_from_tray(self) -> None:
+        self.root.deiconify()
+        self.root.state("normal")
+        self.root.lift()
+        self.root.focus_force()
+        if self.config.compact_mode or self.config.always_on_top:
+            self._enforce_win32_topmost(True)
+
+    def _on_tray_action(self, action: str) -> None:
+        if action == "open":
+            self._restore_from_tray()
+        elif action == "toggle_hud":
+            self._restore_from_tray()
+            self._apply_view_mode(not self.config.compact_mode)
+        elif action == "toggle_watch":
+            self._toggle_watching()
+        elif action == "rate_history":
+            self._restore_from_tray()
+            self._open_rate_history()
+        elif action == "check_updates":
+            self._restore_from_tray()
+            self.check_for_updates_async(manual=True)
+        elif action == "quit":
+            self._quit_app()
 
     def recalculate_all_estimates(self, quiet: bool = False) -> None:
         """Re-run pricing math on all fetched items after settings change (no extra API calls)."""
@@ -5372,18 +5900,27 @@ class PoE2CompanionApp:
                 self.insp_range_lbl.configure(text=message)
 
     def _on_close(self) -> None:
-        if self._update_check_after_id is not None:
-            try:
-                self.root.after_cancel(self._update_check_after_id)
-            except tk.TclError:
-                pass
-            self._update_check_after_id = None
-        if self._rate_sync_after_id is not None:
-            try:
-                self.root.after_cancel(self._rate_sync_after_id)
-            except tk.TclError:
-                pass
-            self._rate_sync_after_id = None
+        if self.config.minimize_to_tray and self._tray_icon is not None:
+            self._capture_full_window_size()
+            self._save_queue()
+            self.config.save()
+            self.root.withdraw()
+            return
+        self._quit_app()
+
+    def _quit_app(self) -> None:
+        for attr in ("_update_check_after_id", "_rate_sync_after_id", "_listings_refresh_after_id"):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.root.after_cancel(aid)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+        self._hotkey_manager.unregister_all()
+        if self._tray_icon is not None:
+            self._tray_icon.stop()
+            self._tray_icon = None
         self._capture_full_window_size()
         self._stop_event.set()
         self._save_queue()

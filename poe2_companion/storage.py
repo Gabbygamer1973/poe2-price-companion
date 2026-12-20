@@ -159,7 +159,9 @@ def diff_and_save_listings_snapshot(
             current_map[lid] = item
 
     newly_sold: List[Dict[str, Any]] = []
-    now_str = datetime.now().strftime("%H:%M")
+    now_dt = datetime.now()
+    now_str = now_dt.strftime("%H:%M")
+    now_iso = now_dt.isoformat(timespec="seconds")
     if prev_map:
         for lid, old_item in prev_map.items():
             if lid not in current_map:
@@ -170,11 +172,12 @@ def diff_and_save_listings_snapshot(
                     "currency": old_item.get("currency", ""),
                     "stash_name": old_item.get("stash_name", ""),
                     "detected_at": now_str,
+                    "sold_at_iso": now_iso,
                 }
                 newly_sold.append(sold_entry)
 
     if newly_sold:
-        sold_history = (newly_sold + sold_history)[:50]
+        sold_history = (newly_sold + sold_history)[:200]
 
     path.parent.mkdir(parents=True, exist_ok=True)
     try:

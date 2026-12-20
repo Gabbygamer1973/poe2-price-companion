@@ -53,7 +53,11 @@ Grinding Gear Games prohibits automated clicking, stash sweeping, and memory rea
 - **Full View**: Shows your full **Stash Appraisal Queue**, **Selected Item Inspector**, **Parsed Modifiers**, **Live Comparable Listings**, and the **My Listings** tab. Resize the window freely — your expanded dimensions are saved automatically.
 - **Compact HUD**: Click **`Compact HUD`** in the top toolbar to collapse into a small always-on-top overlay snapped to the upper-right corner of your active monitor. It displays the latest appraised item, value tier badge, suggested price, equivalent divine value, and 1-click **`Copy Price`**, **`Note`**, **`Trade ↗`**, and **`Done & Next ✓`** controls. Click **`Expand ⤢`** to return to Full View.
 - **Pin Top**: Keeps the window above PoE 2 (in Windowed Fullscreen mode) without stealing focus from the game.
-- **Watching Ctrl+C / Paused**: Click **`● Watching Ctrl+C`** to pause clipboard monitoring when copying non-PoE text, or click **`Paste`** to manually appraise whatever is currently on your clipboard.
+- **Global Hotkeys (Zero Alt-Tabbing)**: Customizable in **Settings → Global Hotkeys** (only controls the companion window, never sends inputs to PoE 2):
+  - **`Alt+Q`** — Toggle **Compact HUD ↔ Full View** (or restore from the system tray).
+  - **`Alt+D`** — **`Done ✓ & Copy Next`**.
+  - **`Alt+E`** — **`Copy Suggested Price`**.
+- **Windows System Tray**: The app runs cleanly in the Windows notification area (right-click the tray icon to Open, Toggle HUD, Pause/Resume `Ctrl+C`, open Currency History, Check Updates, or Exit). Enable **`Close button minimizes to Windows system tray`** in Settings if you'd like closing the window to tuck it into the tray.
 
 ---
 
@@ -74,7 +78,9 @@ Grinding Gear Games prohibits automated clicking, stash sweeping, and memory rea
 - **Multi-select for batch actions**: Use **`Ctrl+Click`**, **`Shift+Click`**, or **`Ctrl+A`** to select multiple appraisals (a live count & estimated value badge appears in the queue header). Action buttons and right-click menus automatically switch to batch mode:
   - **Mark N Done ✓ / Undone**, **Re-check (N)**, **Remove (N)** (or press **`Delete`**), **Nudge Selected Prices ±10%**, **Copy Price Summary**, and **Export Selected to CSV**.
 - **Right-click a single row** to inspect the item card, compare side-by-side with the top comparable, copy price, re-check, open on `poe2trade`, or remove it.
-- **Auto-Save & Export**: Your queue is automatically saved across app restarts, and you can export the full queue (or just your selected batch) via **`Export CSV`**.
+- **Open Prefix / Suffix & Mod Tiers**: Copy items with **`Ctrl+Alt+C`** to see a crafting badge right in the Inspector and Side-by-Side Comparison header (e.g. **`2P / 3S · Open Prefix`**) plus `[P T1]` / `[S T2]` tags next to each parsed modifier.
+- **Dump-Tab Triage (`Clear Dump`)**: Set your **`DUMP threshold (ex)`** in Settings (default `3 ex`), then click **`Clear Dump`** in the queue action bar to purge low-value clutter in one click so only `MID` / `GOOD` / `BIG HIT` items remain.
+- **Price-Cluster Visual Bar**: Inside the Inspector's Price Callout Card, a compact horizontal cluster bar plots skipped low outliers (red hollow dots), market comps (blue dots), and your suggested price (gold diamond).
 
 ---
 
@@ -122,7 +128,7 @@ Because PoE 2 Merchant / buyout tabs require **whole-number** currency amounts, 
 Click the **`📈 1 div = ... · 1 chaos = ...`** live rates badge in the tab bar to open the **Currency Exchange History** window:
 - **Interactive Histogram & Trend Line**: Switch between **`Divine → Ex`**, **`Chaos → Ex`**, **`Divine → Chaos`**, and **`Annul → Ex`** across **`24h`**, **`7d`**, **`30d`**, or **`All`** timeframes.
 - **Hover Crosshair & Stats**: Hover over any bar/point to inspect the exact timestamp, rate, and `%` change vs. period start, alongside Current, Period Change, Low/High, and Average cards.
-- **Automatic Hourly Tracking**: History is stored per league (`rate_history.json`) and automatically records a fresh snapshot every hour while the app is open (or whenever you click **`↻ Sync Now`**).
+- **Automatic 7-Day Backfill & Hourly Tracking**: On first launch in a league, the app automatically pulls 7-day currency sparklines from `poe.ninja` so your chart has immediate trend context, then appends fresh live `poe2trade` snapshots hourly while the app stays open (`rate_history.json`).
 - **Live Quick Converter**: Type any amount in the bottom converter bar (e.g. `1.8 Divine`) to instantly see exact conversions across Divine, Chaos, Exalted, and Annulment Orbs.
 
 ### Quick Price Nudges
@@ -138,7 +144,7 @@ Items are automatically badged **`BIG HIT`** (gold), **`GOOD`** (green), **`MID`
 Switch to the **`My Listings`** tab to monitor your live `poe2trade` items:
 - **Account Setup**: Enter your PoE account (`Name#1234`), or add your `POESESSID` cookie in **Settings** to auto-detect your account and receive higher trade API rate limits.
 - **Listing Health**: Flags **Instant Buyout** vs. **Whisper (Tab)** listings and highlights **Stale** items listed longer than your configured threshold (default `24h`).
-- **Sold Item Detection**: Each refresh compares against your previous snapshot and logs items that sold or left your stash in the **Recently Sold** panel with an estimated total value.
+- **Sold Item Alerts & Profit Tracker**: Enable **`Auto-refresh My Listings`** in Settings (e.g. every 15 minutes) to receive a non-focus-stealing bottom-right **`💰 Item Sold!`** toast + optional chime whenever a listed item sells. Filter **Recently Sold** by **`Today`**, **`7d`**, or **`All`** for live revenue totals, or click **`Export CSV`** to export your sales log.
 - **Batch Re-Price**: Select one or multiple stale listings (`Ctrl+Click` / `Shift+Click` / `Ctrl+A`) and click **`Re-price Selected in Queue`** to queue all of them for fresh appraisal at once.
 
 ### Connecting Your `POESESSID` (Guided 1-Copy Setup — Optional)

@@ -167,6 +167,8 @@ class ParsedMod:
     kind: str = "explicit"  # explicit | implicit | enchant | rune | fractured | desecrated
     enabled: bool = True
     stat_id: Optional[str] = None
+    affix_slot: str = ""  # prefix | suffix | ""
+    tier: str = ""  # e.g. T1, T2
 
     @property
     def representative_value(self) -> Optional[float]:
@@ -198,7 +200,43 @@ class ParsedItem:
     evasion: Optional[int] = None
     energy_shield: Optional[int] = None
     existing_note: Optional[str] = None
+    prefix_count: Optional[int] = None
+    suffix_count: Optional[int] = None
     mods: List[ParsedMod] = field(default_factory=list)
+
+    @property
+    def max_affixes_per_side(self) -> int:
+        r = self.rarity.lower()
+        if r == "magic":
+            return 1
+        if r == "rare":
+            if "jewel" in self.item_class.lower():
+                return 2
+            return 3
+        return 0
+
+    @property
+    def open_affix_summary(self) -> str:
+        """Return crafting affix summary when Ctrl+Alt+C Prefix/Suffix headers were present."""
+        if self.prefix_count is None or self.suffix_count is None:
+            return ""
+        cap = self.max_affixes_per_side
+        if cap <= 0:
+            return ""
+        p = self.prefix_count
+        s = self.suffix_count
+        open_p = max(0, cap - p)
+        open_s = max(0, cap - s)
+        base = f"{p}P / {s}S"
+        if self.corrupted or self.mirrored:
+            return base
+        if open_p and open_s:
+            return f"{base} · Open P+S"
+        if open_p:
+            return f"{base} · Open Prefix"
+        if open_s:
+            return f"{base} · Open Suffix"
+        return f"{base} · Full"
 
     @property
     def display_name(self) -> str:
@@ -385,6 +423,9 @@ def parse_item_text(raw_text: str) -> Optional[ParsedItem]:
     energy_shield: Optional[int] = None
     existing_note: Optional[str] = None
     mods: List[ParsedMod] = []
+    seen_affix_headers = False
+    prefix_headers = 0
+    suffix_headers = 0
 
     seen_item_level = False
 
@@ -394,13 +435,30 @@ def parse_item_text(raw_text: str) -> Optional[ParsedItem]:
             continue
 
         block_is_meta_only = True
-        candidate_mod_lines: List[Tuple[str, Optional[str]]] = []
+        candidate_mod_lines: List[Tuple[str, Optional[str], str, str]] = []
         active_header_kind: Optional[str] = None
+        active_affix_slot: str = ""
+        active_tier: str = ""
 
         for line in block:
             # Parse Ctrl+Alt+C modifier group headers: { Implicit Modifier ... } / { Prefix Modifier ... }
             if line.startswith("{") and line.endswith("}"):
                 hdr_low = line.lower()
+                active_affix_slot = ""
+                active_tier = ""
+                m_tier = re.search(r"tier\s*:\s*(\d+)", hdr_low)
+                if m_tier:
+                    active_tier = f"T{m_tier.group(1)}"
+
+                if "prefix modifier" in hdr_low:
+                    active_affix_slot = "prefix"
+                    prefix_headers += 1
+                    seen_affix_headers = True
+                elif "suffix modifier" in hdr_low:
+                    active_affix_slot = "suffix"
+                    suffix_headers += 1
+                    seen_affix_headers = True
+
                 if "implicit" in hdr_low:
                     active_header_kind = "implicit"
                 elif "enchant" in hdr_low:
@@ -470,12 +528,12 @@ def parse_item_text(raw_text: str) -> Optional[ParsedItem]:
                 continue
 
             block_is_meta_only = False
-            candidate_mod_lines.append((line, active_header_kind))
+            candidate_mod_lines.append((line, active_header_kind, active_affix_slot, active_tier))
 
         if block_is_meta_only or not candidate_mod_lines:
             continue
 
-        raw_candidates = [ln for ln, _ in candidate_mod_lines]
+        raw_candidates = [ln for ln, _, _, _ in candidate_mod_lines]
 
         # Skip descriptive blocks on currencies/gems or flavour text on uniques
         if rarity.lower() in {"currency", "gem", "divination card"} or item_class in STACKABLE_CLASSES:
@@ -490,7 +548,7 @@ def parse_item_text(raw_text: str) -> Optional[ParsedItem]:
             if idx == 1 and not any(re.search(r"\d", l) for l in raw_candidates):
                 continue
 
-        for line, header_kind in candidate_mod_lines:
+        for line, header_kind, affix_slot, tier in candidate_mod_lines:
             clean, template, values, kind = normalize_mod_line(line)
             if not clean:
                 continue
@@ -504,6 +562,8 @@ def parse_item_text(raw_text: str) -> Optional[ParsedItem]:
                     values=values,
                     kind=kind,
                     enabled=(kind in {"explicit", "implicit", "fractured", "desecrated"}),
+                    affix_slot=affix_slot,
+                    tier=tier,
                 )
             )
 
@@ -529,5 +589,7 @@ def parse_item_text(raw_text: str) -> Optional[ParsedItem]:
         evasion=evasion,
         energy_shield=energy_shield,
         existing_note=existing_note,
+        prefix_count=prefix_headers if seen_affix_headers else None,
+        suffix_count=suffix_headers if seen_affix_headers else None,
         mods=mods,
     )

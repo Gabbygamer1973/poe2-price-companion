@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from poe2_companion.config import AppConfig
+from poe2_companion.hotkeys_win import MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, parse_hotkey
 from poe2_companion.parser import parse_item_text
 from poe2_companion.pricing import PriceEstimate, get_value_tier, nudge_estimate
 from poe2_companion.storage import (
@@ -25,9 +26,9 @@ from poe2_companion.trade_api import (
 
 class TestNewFeatures(unittest.TestCase):
     def test_value_tiers(self):
-        cfg = AppConfig(high_value_ex=15.0, big_hit_ex=90.0)
+        cfg = AppConfig(dump_threshold_ex=3.0, high_value_ex=15.0, big_hit_ex=90.0)
         cfg.currency_rates["divine"] = 100.0
-        dump = PriceEstimate(1, "exalted", 1.0, 1, 1, 2, 5, 5, "High")
+        dump = PriceEstimate(3, "exalted", 3.0, 2, 3, 4, 5, 5, "High")
         mid = PriceEstimate(5, "exalted", 5.0, 4, 5, 6, 5, 5, "High")
         good = PriceEstimate(20, "exalted", 20.0, 18, 20, 25, 5, 5, "High")
         bighit = PriceEstimate(1.5, "divine", 150.0, 130, 150, 180, 5, 5, "High")
@@ -35,6 +36,16 @@ class TestNewFeatures(unittest.TestCase):
         self.assertEqual(get_value_tier(mid, cfg)[0], "MID")
         self.assertEqual(get_value_tier(good, cfg)[0], "GOOD")
         self.assertEqual(get_value_tier(bighit, cfg)[0], "BIG HIT")
+
+    def test_parse_global_hotkey_specs(self):
+        self.assertEqual(parse_hotkey("Alt+Q"), (MOD_ALT | MOD_NOREPEAT, ord("Q")))
+        self.assertEqual(
+            parse_hotkey("Ctrl+Alt+D"), (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord("D"))
+        )
+        self.assertEqual(parse_hotkey("F6"), (MOD_NOREPEAT, 0x75))
+        # Rejects bare letters so normal typing can never be hijacked
+        self.assertIsNone(parse_hotkey("Q"))
+        self.assertIsNone(parse_hotkey(""))
 
     def test_nudge_estimate_amount_percent_and_currency_cycle(self):
         cfg = AppConfig()

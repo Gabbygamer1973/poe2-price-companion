@@ -42,6 +42,34 @@ The simplest ideas are often the most profound."""
         self.assertEqual(item.mods[0].kind, "implicit")
         self.assertEqual(item.mods[1].values, [58.0])
 
+    def test_parses_prefix_suffix_counts_tiers_and_open_affix_summary(self):
+        raw = """Item Class: Boots
+Rarity: Rare
+Brimstone Stride
+Sekhema Sandals
+--------
+Item Level: 81
+--------
+{ Prefix Modifier "Vivid" (Tier: 1) — Life }
++88(80-89) to maximum Life
+{ Prefix Modifier "Cheetah's" (Tier: 1) — Speed }
+30% increased Movement Speed
+{ Suffix Modifier "of the Furnace" (Tier: 2) — Elemental, Fire, Resistance }
++34(30-35)% to Fire Resistance
+{ Suffix Modifier "of the Tempest" (Tier: 3) — Elemental, Lightning, Resistance }
++28(25-29)% to Lightning Resistance
+{ Suffix Modifier "of the Walrus" (Tier: 2) — Elemental, Cold, Resistance }
++33(30-35)% to Cold Resistance"""
+        item = parse_item_text(raw)
+        assert item is not None
+        self.assertEqual(item.prefix_count, 2)
+        self.assertEqual(item.suffix_count, 3)
+        self.assertEqual(item.open_affix_summary, "2P / 3S · Open Prefix")
+        self.assertEqual(item.mods[0].affix_slot, "prefix")
+        self.assertEqual(item.mods[0].tier, "T1")
+        self.assertEqual(item.mods[2].affix_slot, "suffix")
+        self.assertEqual(item.mods[2].tier, "T2")
+
     def test_parses_rare_with_advanced_ctrl_alt_c_mods(self):
         raw = """Item Class: Boots
 Rarity: Rare
