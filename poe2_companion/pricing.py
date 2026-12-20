@@ -54,17 +54,26 @@ class PriceEstimate:
     def paste_note(self) -> str:
         return f"~price {self.paste_number} {self.suggested_currency}"
 
-    @property
-    def display_price(self) -> str:
+    def format_display(self, divine_rate: float = 120.0) -> str:
         base = f"{self.paste_number} {self.short_currency}"
         if self.stack_size > 1:
             total_ex = self.suggested_exalted * self.stack_size
-            return f"{base}/ea (~{format_compact_ex(total_ex)} total)"
+            return f"{base}/ea (~{format_compact_ex(total_ex, divine_rate=divine_rate)} total)"
         return base
+
+    def format_range(self, divine_rate: float = 120.0) -> str:
+        return (
+            f"{format_compact_ex(self.min_exalted, divine_rate=divine_rate)} – "
+            f"{format_compact_ex(self.max_exalted, divine_rate=divine_rate)}"
+        )
+
+    @property
+    def display_price(self) -> str:
+        return self.format_display()
 
     @property
     def market_range_text(self) -> str:
-        return f"{format_compact_ex(self.min_exalted)} – {format_compact_ex(self.max_exalted)}"
+        return self.format_range()
 
 
 def format_compact_ex(exalted_value: float, divine_rate: float = 120.0) -> str:
@@ -86,9 +95,9 @@ def to_exalted(amount: float, currency: str, rates: Dict[str, float]) -> Optiona
     return amount * rate
 
 
-def _round_clean_price(amount: float, currency: str) -> float:
+def _round_clean_price(amount: float, currency: str, *, whole_numbers: bool = False) -> float:
     if currency == "divine":
-        if amount >= 10:
+        if whole_numbers or amount >= 10:
             return float(max(1, round(amount)))
         if amount >= 5:
             return max(0.5, round(amount * 2) / 2)
@@ -97,6 +106,122 @@ def _round_clean_price(amount: float, currency: str) -> float:
     if amount >= 1:
         return float(max(1, round(amount)))
     return 1.0
+
+
+def format_currency_equivalents(estimate: PriceEstimate, config: AppConfig) -> str:
+    """Return a concise conversion string showing equivalent prices in other major currencies."""
+    ex_val = estimate.suggested_exalted
+    if ex_val <= 0:
+        return ""
+    rates = config.currency_rates
+    cur = estimate.suggested_currency.lower()
+    div_rate = float(rates.get("divine", 0.0) or 0.0)
+    chaos_rate = float(rates.get("chaos", 0.0) or 0.0)
+    vaal_rate = float(rates.get("vaal", 0.0) or 0.0)
+    alch_rate = float(rates.get("alch", 0.0) or 0.0)
+
+    parts: List[str] = []
+    if cur != "divine" and div_rate > 0 and (ex_val / div_rate) >= 0.1:
+        div_eq = ex_val / div_rate
+        div_str = f"{div_eq:.2f}".rstrip("0").rstrip(".") if div_eq < 10 else f"{round(div_eq):.0f}"
+        parts.append(f"{div_str} div")
+    if cur not in ("exalted", "exalt"):
+        if ex_val >= 1.0:
+            ex_whole = max(1, int(round(ex_val)))
+            parts.append(f"{ex_whole} ex")
+        else:
+            ex_str = f"{ex_val:.2f}".rstrip("0").rstrip(".")
+            parts.append(f"{ex_str} ex")
+    if cur != "chaos" and chaos_rate > 0 and (ex_val / chaos_rate) >= 1.0:
+        chaos_whole = max(1, int(round(ex_val / chaos_rate)))
+        parts.append(f"{chaos_whole} chaos")
+    if ex_val < 1.0:
+        if cur != "vaal" and vaal_rate > 0 and (ex_val / vaal_rate) >= 0.75:
+            parts.append(f"{max(1, int(round(ex_val / vaal_rate)))} vaal")
+        if cur != "alch" and alch_rate > 0 and (ex_val / alch_rate) >= 0.75:
+            parts.append(f"{max(1, int(round(ex_val / alch_rate)))} alch")
+
+    if not parts:
+        return ""
+    return "≈ " + "  ·  ".join(parts)
+
+
+def choose_whole_number_price(
+    target_ex: float,
+    preferred_currency: str,
+    rates: Dict[str, float],
+    *,
+    dominant_currency: str = "",
+    snap_tolerance: float = 0.05,
+) -> Tuple[str, float, float, Optional[Tuple[str, float]]]:
+    """Choose the closest whole-number currency and amount across the currency ladder.
+
+    Steps down cleanly through liquid currencies when the preferred currency would be
+    fractional (e.g. 0.5 mirror -> div, 1.8 div -> ex, 2.7 chaos -> ex, 1.5 annul -> ex,
+    1.5 ex -> chaos when chaos < ex, or < 1 ex -> vaal/alch/regal).
+
+    Returns:
+        (currency, amount, exalted_value, converted_from)
+        where `converted_from` is `(orig_currency, orig_fractional_amount)` if stepped down.
+    """
+    pref = preferred_currency.lower().strip()
+    pref_rate = float(rates.get(pref, 0.0) or 0.0)
+    if pref_rate <= 0 or target_ex <= 0:
+        amt = _round_clean_price(max(1.0, target_ex), "exalted", whole_numbers=True)
+        return "exalted", amt, amt, None
+
+    raw_amt = target_ex / pref_rate
+    nearest = max(1, round(raw_amt))
+    rel_err = abs(raw_amt - nearest) / raw_amt if raw_amt > 0 else 1.0
+
+    # Keep preferred currency if already within snap_tolerance of a whole number (or >= 10 units)
+    if raw_amt >= 0.95 and (rel_err <= snap_tolerance or raw_amt >= 10.0):
+        return pref, float(nearest), float(nearest) * pref_rate, None
+
+    # Build ordered step-down candidates strictly smaller than preferred currency
+    candidates: List[str] = []
+    if pref == "mirror":
+        candidates.extend(["divine", "exalted", "chaos"])
+    elif pref == "divine":
+        if dominant_currency == "chaos":
+            candidates.extend(["chaos", "exalted"])
+        else:
+            candidates.extend(["exalted", "chaos"])
+    else:
+        candidates.extend(["exalted", "chaos"])
+
+    # For sub-1-exalt items, also allow stepping down into standard sub-exalt orbs
+    if target_ex < 0.95:
+        for sub_cur in ("vaal", "alch", "regal"):
+            if sub_cur not in candidates:
+                candidates.append(sub_cur)
+
+    best_choice: Optional[Tuple[float, int, str, float, float]] = None
+    for priority_idx, cand in enumerate(candidates):
+        if cand == pref:
+            continue
+        cand_rate = float(rates.get(cand, 0.0) or 0.0)
+        if cand_rate <= 0 or cand_rate >= pref_rate:
+            continue
+        cand_raw = target_ex / cand_rate
+        if cand_raw < 0.75:
+            continue
+        cand_whole = max(1, round(cand_raw))
+        cand_err = abs(cand_raw - cand_whole) / cand_raw
+        # Prefer first candidate that achieves <= snap_tolerance; otherwise pick lowest error
+        if cand_err <= snap_tolerance and target_ex >= 0.95:
+            return cand, float(cand_whole), float(cand_whole) * cand_rate, (pref, round(raw_amt, 2))
+        if cand_err < rel_err:
+            score = (round(cand_err, 4), priority_idx, cand, float(cand_whole), float(cand_whole) * cand_rate)
+            if best_choice is None or (score[0], score[1]) < (best_choice[0], best_choice[1]):
+                best_choice = score
+
+    if best_choice is not None:
+        _, _, cand, cand_amt, cand_ex = best_choice
+        return cand, cand_amt, cand_ex, (pref, round(raw_amt, 2))
+
+    # Fallback: keep nearest whole integer in preferred currency
+    return pref, float(nearest), float(nearest) * pref_rate, None
 
 
 def estimate_price(
@@ -181,19 +306,38 @@ def estimate_price(
     # Choose best currency to display/list in
     currency_counts = Counter(listing.currency for _, listing in trimmed)
     dominant_currency = currency_counts.most_common(1)[0][0]
+    whole_only = bool(getattr(config, "whole_number_prices", True))
+    converted_from: Optional[Tuple[str, float]] = None
 
-    if target_ex >= divine_rate * 0.90 or (dominant_currency == "divine" and target_ex >= divine_rate * 0.5):
-        out_currency = "divine"
-        out_amount = _round_clean_price(target_ex / divine_rate, "divine")
-        out_ex = out_amount * divine_rate
-    elif dominant_currency in rates and dominant_currency not in ("exalted", "exalt", "divine") and currency_counts[dominant_currency] == len(trimmed):
-        out_currency = dominant_currency
-        out_amount = _round_clean_price(target_ex / rates[dominant_currency], dominant_currency)
-        out_ex = out_amount * rates[dominant_currency]
+    mirror_rate = float(rates.get("mirror", 0.0) or 0.0)
+    if mirror_rate > 0 and (target_ex >= mirror_rate * 0.90 or (dominant_currency == "mirror" and target_ex >= mirror_rate * 0.5)):
+        preferred_currency = "mirror"
+    elif divine_rate > 0 and (
+        target_ex >= divine_rate * 0.90
+        or (dominant_currency == "divine" and target_ex >= divine_rate * 0.5)
+    ):
+        preferred_currency = "divine"
+    elif (
+        dominant_currency in rates
+        and dominant_currency not in ("exalted", "exalt", "divine")
+        and currency_counts[dominant_currency] >= max(1, int(len(trimmed) * 0.6 + 0.999))
+    ):
+        preferred_currency = dominant_currency
     else:
-        out_currency = "exalted"
-        out_amount = _round_clean_price(target_ex, "exalted")
-        out_ex = out_amount
+        preferred_currency = "exalted"
+
+    if whole_only:
+        out_currency, out_amount, out_ex, converted_from = choose_whole_number_price(
+            target_ex,
+            preferred_currency,
+            rates,
+            dominant_currency=dominant_currency,
+        )
+    else:
+        out_currency = preferred_currency
+        pref_rate = float(rates.get(out_currency, 1.0) or 1.0)
+        out_amount = _round_clean_price(target_ex / pref_rate, out_currency, whole_numbers=False)
+        out_ex = out_amount * pref_rate
 
     # Confidence calculation
     spread_ratio = (max_ex / min_ex) if min_ex > 0 else 99.0
@@ -205,6 +349,11 @@ def estimate_price(
         confidence = "Low"
 
     notes: List[str] = []
+    if converted_from is not None:
+        orig_cur, orig_amt = converted_from
+        orig_lbl = CURRENCY_SHORT_LABELS.get(orig_cur, orig_cur)
+        amt_txt = f"{orig_amt:.2f}".rstrip("0").rstrip(".")
+        notes.append(f"Whole-number conversion from ~{amt_txt} {orig_lbl}")
     if search_result.note:
         notes.append(search_result.note)
     if skip > 0:
@@ -258,6 +407,7 @@ def nudge_estimate(
     rates = config.currency_rates
     cur = estimate.suggested_currency
     amt = estimate.suggested_amount
+    whole_only = bool(getattr(config, "whole_number_prices", True))
 
     if cycle_currency:
         ex_val = estimate.suggested_exalted
@@ -266,21 +416,23 @@ def nudge_estimate(
         idx = CYCLE_CURRENCIES.index(cur) if cur in CYCLE_CURRENCIES else -1
         new_cur = CYCLE_CURRENCIES[(idx + 1) % len(CYCLE_CURRENCIES)]
         rate = float(rates.get(new_cur, 1.0)) or 1.0
-        new_amt = _round_clean_price(ex_val / rate, new_cur)
+        new_amt = _round_clean_price(ex_val / rate, new_cur, whole_numbers=whole_only)
         new_ex = new_amt * rate
     else:
+        div_step = 1.0 if whole_only else 0.5
         if delta_pct != 0.0:
             raw_amt = amt * (1.0 + delta_pct / 100.0)
-            new_amt = _round_clean_price(raw_amt, cur)
+            new_amt = _round_clean_price(raw_amt, cur, whole_numbers=whole_only)
             # Ensure a +/-10% click visibly moves small integers by at least 1 step
             if new_amt == amt:
-                step = 0.5 if cur == "divine" and amt < 5 else 1.0
-                new_amt = max(0.5 if cur == "divine" else 1.0, amt + (step if delta_pct > 0 else -step))
+                step = div_step if cur == "divine" and amt < 5 else 1.0
+                min_floor = div_step if cur == "divine" else 1.0
+                new_amt = max(min_floor, amt + (step if delta_pct > 0 else -step))
         else:
-            step = (0.5 if cur == "divine" and amt < 5 else 1.0) * (1 if delta_amount >= 0 else -1)
+            step = (div_step if cur == "divine" and amt < 5 else 1.0) * (1 if delta_amount >= 0 else -1)
             if abs(delta_amount) != 1.0 and delta_amount != 0.0:
                 step = delta_amount
-            min_floor = 0.5 if cur == "divine" else 1.0
+            min_floor = div_step if cur == "divine" else 1.0
             new_amt = round(max(min_floor, amt + step), 2)
         new_cur = cur
         rate = float(rates.get(new_cur, 0.0))

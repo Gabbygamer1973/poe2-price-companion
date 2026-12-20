@@ -1087,13 +1087,14 @@ class PoE2TradeClient:
         *,
         status_cb: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, float]:
-        """Fetch current league Divine & Chaos Orb values in Exalted Orbs from poe2trade."""
+        """Fetch current league Divine, Chaos, and Annulment Orb values in Exalted Orbs from poe2trade."""
         league_name = self.config.league or (self.leagues[0] if self.leagues else "Standard")
         league_encoded = urllib.parse.quote(league_name, safe="")
         search_path = f"/api/trade2/search/poe2/{league_encoded}"
         updated: Dict[str, float] = {}
+        last_error: Optional[TradeAPIError] = None
 
-        def _query_median_in_exalted(orb_name: str) -> Optional[float]:
+        def _query_median_price(orb_name: str, price_currency: str = "exalted") -> Optional[float]:
             if status_cb:
                 status_cb(f"Syncing live {orb_name} rate...")
             payload = {
@@ -1104,7 +1105,7 @@ class PoE2TradeClient:
                         "trade_filters": {
                             "filters": {
                                 "collapse": {"option": "true"},
-                                "price": {"option": "exalted"},
+                                "price": {"option": price_currency},
                             }
                         }
                     },
@@ -1128,7 +1129,7 @@ class PoE2TradeClient:
             vals: List[float] = []
             for entry in fresp.get("result", []):
                 price = (entry.get("listing") or {}).get("price") or {}
-                if str(price.get("currency", "")).lower() != "exalted":
+                if str(price.get("currency", "")).lower() != price_currency:
                     continue
                 try:
                     amt = float(price.get("amount"))
@@ -1142,19 +1143,29 @@ class PoE2TradeClient:
             trimmed = vals[1:] if len(vals) >= 4 else vals
             return round(float(statistics.median(trimmed)), 2)
 
-        div_ex = _query_median_in_exalted("Divine Orb")
-        if div_ex and div_ex >= 5.0:
-            self.config.currency_rates["divine"] = div_ex
-            updated["divine"] = div_ex
-
-        chaos_ex = _query_median_in_exalted("Chaos Orb")
-        if chaos_ex and chaos_ex >= 0.1:
-            self.config.currency_rates["chaos"] = chaos_ex
-            updated["chaos"] = chaos_ex
+        for key, orb_name, min_valid in (
+            ("divine", "Divine Orb", 5.0),
+            ("chaos", "Chaos Orb", 0.05),
+            ("annul", "Orb of Annulment", 0.5),
+        ):
+            try:
+                val_ex = _query_median_price(orb_name, "exalted")
+                # If Chaos is worth < 1 ex and has no exalted listings, check Exalted priced in Chaos
+                if key == "chaos" and not val_ex:
+                    ex_in_chaos = _query_median_price("Exalted Orb", "chaos")
+                    if ex_in_chaos and ex_in_chaos > 0:
+                        val_ex = round(1.0 / ex_in_chaos, 3)
+                if val_ex and val_ex >= min_valid:
+                    self.config.currency_rates[key] = val_ex
+                    updated[key] = val_ex
+            except TradeAPIError as exc:
+                last_error = exc
 
         if updated:
             self.config.rates_updated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
             self.config.save()
+        elif last_error is not None:
+            raise last_error
         return updated
 
     def detect_account_name(

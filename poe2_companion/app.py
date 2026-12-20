@@ -37,6 +37,7 @@ from .pricing import (
     PriceEstimate,
     estimate_price,
     format_compact_ex,
+    format_currency_equivalents,
     get_value_tier,
     nudge_estimate,
 )
@@ -373,6 +374,9 @@ class SettingsDialog(tk.Toplevel):
         self.instant_uniques_var = tk.BooleanVar(value=config.unique_currency_instant_only)
         l_chk("Instant Buyout Only for Uniques & Currency", self.instant_uniques_var)
 
+        self.whole_numbers_var = tk.BooleanVar(value=config.whole_number_prices)
+        l_chk("Whole-number listing prices (auto-convert down currency ladder)", self.whole_numbers_var)
+
         self.priority_mods_var = tk.StringVar(value=", ".join(config.custom_priority_mods))
         l_fld("Priority mods (comma):", self._entry(left_col, self.priority_mods_var))
 
@@ -512,6 +516,7 @@ class SettingsDialog(tk.Toplevel):
         self.config.mod_min_ratio = mod_ratio
         self.config.max_mods_in_query = max_mods
         self.config.unique_currency_instant_only = self.instant_uniques_var.get()
+        self.config.whole_number_prices = self.whole_numbers_var.get()
         self.config.custom_priority_mods = custom_mods
         self.config.auto_sync_rates = self.auto_rates_var.get()
         self.config.currency_rates["divine"] = div_rate
@@ -1280,6 +1285,16 @@ class PoE2CompanionApp:
         )
         self.insp_tier_lbl.pack(side="right", anchor="center", padx=(0, 6))
 
+        self.insp_conv_lbl = tk.Label(
+            price_box,
+            text="",
+            bg=COLORS["card"],
+            fg=COLORS["accent"],
+            font=("Segoe UI Semibold", 8),
+            anchor="w",
+        )
+        self.insp_conv_lbl.pack(fill="x", pady=(2, 0))
+
         self.insp_range_lbl = tk.Label(
             price_box,
             text="",
@@ -1288,7 +1303,7 @@ class PoE2CompanionApp:
             font=("Segoe UI", 8),
             anchor="w",
         )
-        self.insp_range_lbl.pack(fill="x", pady=(4, 8))
+        self.insp_range_lbl.pack(fill="x", pady=(3, 8))
 
         # Quick Price Nudge Row
         nudge_row = tk.Frame(price_box, bg=COLORS["card"])
@@ -1846,6 +1861,8 @@ class PoE2CompanionApp:
         self.config.league = self.league_var.get()
         self.config.save()
         self._set_status(f"Switched league to {self.config.league}")
+        if self.config.auto_sync_rates:
+            self._sync_currency_rates_async(manual=False, force=True)
         entry = self._current_entry()
         if entry and entry.status in ("No Comps", "Error"):
             self._recheck_selected()
@@ -2124,9 +2141,9 @@ class PoE2CompanionApp:
         suffix = f" · synced {self.config.rates_updated_at[11:]}" if len(self.config.rates_updated_at) >= 16 else ""
         self.rates_badge_lbl.configure(text=f"1 div = {div_s} ex  ·  1 chaos = {ch_s} ex{suffix}")
 
-    def _sync_currency_rates_async(self, manual: bool = False) -> None:
+    def _sync_currency_rates_async(self, manual: bool = False, force: bool = False) -> None:
         # Skip automatic startup sync if already synced within the last 2 hours
-        if not manual and self.config.rates_updated_at:
+        if not manual and not force and self.config.rates_updated_at:
             try:
                 last_dt = datetime.strptime(self.config.rates_updated_at, "%Y-%m-%d %H:%M")
                 if (datetime.now() - last_dt).total_seconds() < 7200:
@@ -2650,8 +2667,9 @@ class PoE2CompanionApp:
     # Queue & Inspector Rendering
     # ------------------------------------------------------------------
     def _row_values(self, entry: QueueEntry) -> Tuple[str, ...]:
-        price_str = entry.estimate.display_price if entry.estimate else "—"
-        range_str = entry.estimate.market_range_text if entry.estimate else "—"
+        div_rate = float(self.config.currency_rates.get("divine", 120.0) or 120.0)
+        price_str = entry.estimate.format_display(div_rate) if entry.estimate else "—"
+        range_str = entry.estimate.format_range(div_rate) if entry.estimate else "—"
         comps_str = str(entry.search_result.total_matches) if entry.search_result else "—"
         tier_str = get_value_tier(entry.estimate, self.config)[0] if entry.estimate else "—"
         done_str = "✓" if entry.done else ""
@@ -2884,17 +2902,20 @@ class PoE2CompanionApp:
             self.insp_price_lbl.configure(text="Searching...", fg=COLORS["amber"])
             self.insp_conf_lbl.configure(text="", bg=COLORS["card"])
             self.insp_tier_lbl.configure(text="", bg=COLORS["card"])
+            self.insp_conv_lbl.configure(text="")
             self.insp_range_lbl.configure(text="Querying official poe2trade API...")
             self.copy_num_btn.configure(text="Copy Price")
         elif entry.status == "Error":
             self.insp_price_lbl.configure(text="Lookup Error", fg=COLORS["red"])
             self.insp_conf_lbl.configure(text="Error", fg=COLORS["red"], bg="#3b1d20")
             self.insp_tier_lbl.configure(text="", bg=COLORS["card"])
+            self.insp_conv_lbl.configure(text="")
             self.insp_range_lbl.configure(text=entry.error_message[:140])
             self.copy_num_btn.configure(text="Copy Price")
         elif entry.estimate:
             est = entry.estimate
-            self.insp_price_lbl.configure(text=est.display_price, fg=COLORS["gold_bright"])
+            div_rate = float(self.config.currency_rates.get("divine", 120.0) or 120.0)
+            self.insp_price_lbl.configure(text=est.format_display(div_rate), fg=COLORS["gold_bright"])
             conf_colors = {
                 "High": (COLORS["green"], "#1b3a28"),
                 "Medium": (COLORS["amber"], "#3d3118"),
@@ -2904,7 +2925,8 @@ class PoE2CompanionApp:
             self.insp_conf_lbl.configure(text=f"{est.confidence} conf.", fg=cfg, bg=cbg)
             t_lbl, t_fg, t_bg = get_value_tier(est, self.config)
             self.insp_tier_lbl.configure(text=t_lbl, fg=t_fg, bg=t_bg)
-            range_extra = f"Range: {est.market_range_text} • {est.unique_sellers} unique sellers"
+            self.insp_conv_lbl.configure(text=format_currency_equivalents(est, self.config))
+            range_extra = f"Range: {est.format_range(div_rate)} • {est.unique_sellers} unique sellers"
             if est.note:
                 range_extra += f" • {est.note}"
             self.insp_range_lbl.configure(text=range_extra)
@@ -2913,6 +2935,7 @@ class PoE2CompanionApp:
             self.insp_price_lbl.configure(text="No Comps", fg=COLORS["muted"])
             self.insp_conf_lbl.configure(text="0 matches", fg=COLORS["muted"], bg=COLORS["card"])
             self.insp_tier_lbl.configure(text="", bg=COLORS["card"])
+            self.insp_conv_lbl.configure(text="")
             note = entry.search_result.note if entry.search_result else "Uncheck niche mods and click Re-check."
             self.insp_range_lbl.configure(text=note)
             self.copy_num_btn.configure(text="Copy Price")
@@ -2991,8 +3014,14 @@ class PoE2CompanionApp:
             self.hud_copy_btn.configure(text="Copy")
         elif entry.estimate:
             est = entry.estimate
-            self.hud_price_lbl.configure(text=est.display_price, fg=COLORS["gold_bright"])
-            self.hud_meta_lbl.configure(text=f"{est.market_range_text} ({est.confidence})")
+            div_rate = float(self.config.currency_rates.get("divine", 120.0) or 120.0)
+            self.hud_price_lbl.configure(text=est.format_display(div_rate), fg=COLORS["gold_bright"])
+            hud_meta = f"{est.format_range(div_rate)} ({est.confidence})"
+            if est.suggested_currency != "divine" and div_rate > 0 and (est.suggested_exalted / div_rate) >= 0.45:
+                div_eq = est.suggested_exalted / div_rate
+                div_str = f"{div_eq:.2f}".rstrip("0").rstrip(".")
+                hud_meta = f"≈ {div_str} div · {est.confidence}"
+            self.hud_meta_lbl.configure(text=hud_meta)
             t_lbl, t_fg, t_bg = get_value_tier(est, self.config)
             self.hud_tier_lbl.configure(text=t_lbl, fg=t_fg, bg=t_bg)
             self.hud_copy_btn.configure(text=f"Copy {est.paste_number}")
@@ -3127,6 +3156,7 @@ class PoE2CompanionApp:
             self.insp_price_lbl.configure(text="—", fg=COLORS["gold_bright"])
             self.insp_conf_lbl.configure(text="", bg=COLORS["card"])
             self.insp_tier_lbl.configure(text="", bg=COLORS["card"])
+            self.insp_conv_lbl.configure(text="")
             self.insp_range_lbl.configure(text="")
             self.hud_item_lbl.configure(text="Waiting for Ctrl+C item...", fg=COLORS["text"])
             self.hud_price_lbl.configure(text="—", fg=COLORS["gold_bright"])

@@ -92,6 +92,7 @@ class AppConfig:
     custom_priority_mods: List[str] = field(default_factory=list)
     pricing_strategy: str = "undercut_median"  # undercut_median | median | lowest_reliable
     undercut_percent: float = 10.0
+    whole_number_prices: bool = True  # Convert fractional divines (e.g. 1.8 div) to whole exalts/chaos for in-game listing
     mod_min_ratio: float = 0.80  # search for >= 80% of item's rolled mod values
     max_mods_in_query: int = 5
     skip_outliers: int = 1

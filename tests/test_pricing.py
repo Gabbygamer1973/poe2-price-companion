@@ -4,7 +4,11 @@ import unittest
 
 from poe2_companion.config import AppConfig
 from poe2_companion.parser import parse_item_text
-from poe2_companion.pricing import estimate_price
+from poe2_companion.pricing import (
+    choose_whole_number_price,
+    estimate_price,
+    format_currency_equivalents,
+)
 from poe2_companion.trade_api import TradeListing, TradeSearchResult
 
 SAMPLE_UNIQUE = """Item Class: Belts
@@ -55,13 +59,14 @@ class TestPricing(unittest.TestCase):
         self.assertEqual(est.paste_note, "~price 18 exalted")
         self.assertEqual(est.confidence, "High")
 
-    def test_formats_high_value_items_in_divines(self):
+    def test_converts_fractional_divines_to_whole_exalts_by_default(self):
+        # After skipping lowest outlier (1.5), trimmed is [1.8, 2.0, 2.0, 2.5] -> median 2.0 div, -10% = 1.8 div -> 216 ex
         listings = [
-            TradeListing("1", 2.0, "divine", "SellerA", "2026-12-19T10:00:00Z"),
-            TradeListing("2", 2.5, "divine", "SellerB", "2026-12-19T10:01:00Z"),
-            TradeListing("3", 3.0, "divine", "SellerC", "2026-12-19T10:02:00Z"),
-            TradeListing("4", 3.0, "divine", "SellerD", "2026-12-19T10:03:00Z"),
-            TradeListing("5", 3.5, "divine", "SellerE", "2026-12-19T10:04:00Z"),
+            TradeListing("1", 1.5, "divine", "SellerA", "2026-12-19T10:00:00Z"),
+            TradeListing("2", 1.8, "divine", "SellerB", "2026-12-19T10:01:00Z"),
+            TradeListing("3", 2.0, "divine", "SellerC", "2026-12-19T10:02:00Z"),
+            TradeListing("4", 2.0, "divine", "SellerD", "2026-12-19T10:03:00Z"),
+            TradeListing("5", 2.5, "divine", "SellerE", "2026-12-19T10:04:00Z"),
         ]
         result = TradeSearchResult(
             query_id="divq",
@@ -72,9 +77,144 @@ class TestPricing(unittest.TestCase):
         est = estimate_price(self.item, result, self.config)
         self.assertIsNotNone(est)
         assert est is not None
-        self.assertEqual(est.suggested_currency, "divine")
-        self.assertAlmostEqual(est.suggested_amount, 2.7, places=1)
-        self.assertEqual(est.paste_note, "~price 2.7 divine")
+        self.assertEqual(est.suggested_currency, "exalted")
+        self.assertEqual(est.suggested_amount, 216.0)
+        self.assertEqual(est.paste_number, "216")
+        self.assertEqual(est.paste_note, "~price 216 exalted")
+        self.assertIn("1.8 div", est.note)
+        equiv = format_currency_equivalents(est, self.config)
+        self.assertIn("1.8 div", equiv)
+        self.assertIn("108 chaos", equiv)
+
+    def test_keeps_whole_divines_when_near_integer_or_fractional_mode_enabled(self):
+        # Exact whole median with 0% undercut stays whole divines
+        whole_cfg = AppConfig(
+            pricing_strategy="median",
+            skip_outliers=0,
+            whole_number_prices=True,
+        )
+        listings = [
+            TradeListing("1", 2.0, "divine", "SellerA", "2026-12-19T10:00:00Z"),
+            TradeListing("2", 2.0, "divine", "SellerB", "2026-12-19T10:01:00Z"),
+            TradeListing("3", 2.0, "divine", "SellerC", "2026-12-19T10:02:00Z"),
+        ]
+        result = TradeSearchResult(
+            query_id="divq2",
+            trade_url="https://www.pathofexile.com/trade2/search/poe2/Standard/divq2",
+            total_matches=3,
+            listings=listings,
+        )
+        est_whole = estimate_price(self.item, result, whole_cfg)
+        self.assertIsNotNone(est_whole)
+        assert est_whole is not None
+        self.assertEqual(est_whole.suggested_currency, "divine")
+        self.assertEqual(est_whole.suggested_amount, 2.0)
+        self.assertEqual(est_whole.paste_note, "~price 2 divine")
+        self.assertIn("240 ex", format_currency_equivalents(est_whole, whole_cfg))
+
+        # When whole_number_prices is disabled, fractional divines remain in divines
+        frac_cfg = AppConfig(
+            pricing_strategy="undercut_median",
+            undercut_percent=10.0,
+            skip_outliers=1,
+            whole_number_prices=False,
+        )
+        frac_listings = [
+            TradeListing("1", 2.0, "divine", "SellerA", "2026-12-19T10:00:00Z"),
+            TradeListing("2", 2.5, "divine", "SellerB", "2026-12-19T10:01:00Z"),
+            TradeListing("3", 3.0, "divine", "SellerC", "2026-12-19T10:02:00Z"),
+            TradeListing("4", 3.0, "divine", "SellerD", "2026-12-19T10:03:00Z"),
+            TradeListing("5", 3.5, "divine", "SellerE", "2026-12-19T10:04:00Z"),
+        ]
+        frac_result = TradeSearchResult(
+            query_id="divq3",
+            trade_url="https://www.pathofexile.com/trade2/search/poe2/Standard/divq3",
+            total_matches=12,
+            listings=frac_listings,
+        )
+        est_frac = estimate_price(self.item, frac_result, frac_cfg)
+        self.assertIsNotNone(est_frac)
+        assert est_frac is not None
+        self.assertEqual(est_frac.suggested_currency, "divine")
+        self.assertAlmostEqual(est_frac.suggested_amount, 2.7, places=1)
+        self.assertEqual(est_frac.paste_note, "~price 2.7 divine")
+
+    def test_whole_number_conversion_works_down_entire_currency_ladder(self):
+        rates = {
+            "mirror": 150000.0,
+            "divine": 120.0,
+            "annul": 15.0,
+            "chaos": 4.0,
+            "exalted": 1.0,
+            "vaal": 0.5,
+            "alch": 0.25,
+            "regal": 0.25,
+        }
+
+        # 0.5 mirror (75,000 ex) -> 625 div
+        cur, amt, _ex, conv = choose_whole_number_price(75000.0, "mirror", rates)
+        self.assertEqual((cur, amt), ("divine", 625.0))
+        self.assertEqual(conv, ("mirror", 0.5))
+
+        # 1.8 div (216 ex) -> 216 ex
+        cur, amt, _ex, conv = choose_whole_number_price(216.0, "divine", rates)
+        self.assertEqual((cur, amt), ("exalted", 216.0))
+        self.assertEqual(conv, ("divine", 1.8))
+
+        # 1.5 annul (22.5 ex) -> 22 ex (banker's rounding to closest whole exalt)
+        cur, amt, _ex, conv = choose_whole_number_price(22.5, "annul", rates)
+        self.assertEqual((cur, amt), ("exalted", 22.0))
+        self.assertEqual(conv, ("annul", 1.5))
+
+        # 2.7 chaos (10.8 ex at 4 ex/chaos) -> 11 ex
+        cur, amt, _ex, conv = choose_whole_number_price(10.8, "chaos", rates)
+        self.assertEqual((cur, amt), ("exalted", 11.0))
+        self.assertEqual(conv, ("chaos", 2.7))
+
+        # 0.5 ex -> 1 vaal, 0.25 ex -> 1 alch
+        cur, amt, _ex, conv = choose_whole_number_price(0.5, "exalted", rates)
+        self.assertEqual((cur, amt), ("vaal", 1.0))
+        self.assertEqual(conv, ("exalted", 0.5))
+
+        cur, amt, _ex, conv = choose_whole_number_price(0.25, "exalted", rates)
+        self.assertEqual((cur, amt), ("alch", 1.0))
+        self.assertEqual(conv, ("exalted", 0.25))
+
+        # If league economy has chaos < exalted (e.g. 1 chaos = 0.5 ex), 1.5 ex -> 3 chaos
+        flipped_rates = {**rates, "chaos": 0.5}
+        cur, amt, _ex, conv = choose_whole_number_price(1.5, "exalted", flipped_rates)
+        self.assertEqual((cur, amt), ("chaos", 3.0))
+        self.assertEqual(conv, ("exalted", 1.5))
+
+    def test_uses_live_synced_currency_rates_for_conversions_and_ranges(self):
+        cfg = AppConfig(pricing_strategy="undercut_median", undercut_percent=10.0, skip_outliers=1)
+        cfg.currency_rates["divine"] = 250.0
+        cfg.currency_rates["chaos"] = 10.0
+
+        listings = [
+            TradeListing("1", 1.5, "divine", "SellerA", "2026-12-19T10:00:00Z"),
+            TradeListing("2", 1.8, "divine", "SellerB", "2026-12-19T10:01:00Z"),
+            TradeListing("3", 2.0, "divine", "SellerC", "2026-12-19T10:02:00Z"),
+            TradeListing("4", 2.0, "divine", "SellerD", "2026-12-19T10:03:00Z"),
+            TradeListing("5", 2.5, "divine", "SellerE", "2026-12-19T10:04:00Z"),
+        ]
+        result = TradeSearchResult(
+            query_id="liveq",
+            trade_url="https://www.pathofexile.com/trade2/search/poe2/Standard/liveq",
+            total_matches=5,
+            listings=listings,
+        )
+        est = estimate_price(self.item, result, cfg)
+        self.assertIsNotNone(est)
+        assert est is not None
+        # 1.8 div at live 250 ex/div = 450 ex (not 216 ex!)
+        self.assertEqual(est.suggested_currency, "exalted")
+        self.assertEqual(est.suggested_amount, 450.0)
+        equiv = format_currency_equivalents(est, cfg)
+        self.assertIn("1.8 div", equiv)
+        self.assertIn("45 chaos", equiv)
+        # Market range uses live 250 ex/div (1.8 div - 2.5 div)
+        self.assertEqual(est.format_range(250.0), "1.8 div – 2.5 div")
 
 
     def test_falls_back_to_raw_currency_when_unmapped(self):
