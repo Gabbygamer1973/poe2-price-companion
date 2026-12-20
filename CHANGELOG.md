@@ -1,0 +1,66 @@
+# Changelog
+
+All notable changes to **PoE 2 Price Companion** are documented in this file.
+
+## [1.5.0] - 2026-12-19
+### Added
+- **7-Day Currency History Backfill**: Automatically pulls 7-day `Divine`, `Chaos`, and `Annul` sparkline trends from `poe.ninja` on first launch in a league and merges them behind live hourly `poe2trade` snapshots.
+- **Customizable Global Hotkeys**: Control the companion from in-game via Win32 `RegisterHotKey` (`Alt+Q` Toggle HUD/Restore, `Alt+D` Done & Next, `Alt+E` Copy Suggested Price) — configurable in **Settings → Global Hotkeys**.
+- **Inspector Price-Cluster Visual Bar**: Plots skipped price-fixers (red), market cluster comps (blue), and your suggested price (gold diamond) inside the Price Callout Card.
+- **Auto-Refresh Sold Alerts & Profit Tracker**: Optional periodic My Listings refresh with non-focus-stealing bottom-right **Item Sold!** toasts, chime alerts, **Today / 7d / All** sales totals, and **Export CSV** for sales history.
+- **Dump-Tab Triage**: Configurable **DUMP threshold (ex)** in Settings plus a 1-click **Clear Dump** button in the queue action bar.
+- **Native Windows System Tray Icon**: Notification-area icon with quick menu (`Open`, `Toggle Compact HUD`, `Pause/Resume Ctrl+C`, `Currency Exchange History`, `Check for Updates`, `Exit`) and optional minimize-to-tray on close.
+- **Open Prefix / Suffix & Mod Tiers**: Parses `Ctrl+Alt+C` Prefix/Suffix headers & tiers (including hybrid mods), showing crafting badges like `2P / 3S · Open Prefix` in the Inspector and Side-by-Side Comparison cards.
+
+## [1.4.0] - 2026-12-19
+### Added
+- **Currency Exchange History Graph & Quick Converter**: Click the live rates badge (`📈 1 div = ...`) to view interactive histogram + trend line charts for `Divine → Ex`, `Chaos → Ex`, `Divine → Chaos`, and `Annul → Ex` (`24h / 7d / 30d / All`), hover crosshair tooltips, KPI cards, automatic hourly per-league tracking, and a live multi-currency quick converter.
+
+## [1.3.1] - 2026-12-19
+### Added
+- **Auto-Copy Item Name for Stash Search**: Selecting a queue row or clicking **Done ✓ & Copy Next** automatically copies the clean item name so you can immediately press `Ctrl+F` → `Ctrl+V` in PoE 2 to highlight it in your stash/inventory.
+- Added 1-click **Copy Name** controls across the Inspector, Side-by-Side Comparison footer, queue right-click menu, and clickable item titles.
+
+## [1.3.0] - 2026-12-19
+### Added
+- **Multi-Select & Batch Processing**: Select multiple appraisals (`Ctrl+Click`, `Shift+Click`, `Ctrl+A`, `Delete`) to batch Mark Done/Undone, Re-check, Nudge ±10%, Copy Price Summary, Export Selected CSV, or Remove.
+- Multi-select support in **My Listings** to batch **Re-price Selected in Queue**.
+
+## [1.2.3] - 2026-12-19
+### Fixed
+- Eliminated 750ms Z-order flicker when the Side-by-Side Comparison window is open while **Pin Top** is active.
+
+## [1.2.2] - 2026-12-19
+### Fixed
+- Fixed right-click context menu cursor positioning and multi-monitor work-area clamping.
+
+## [1.2.1] - 2026-12-19
+### Fixed
+- Kept right-click context menus and the Side-by-Side Comparison window pinned above the main window when **Pin Top** is enabled.
+
+## [1.2.0] - 2026-12-19
+### Added
+- **Side-by-Side Item Comparison & PoE 2 Item Cards**: Double-click or right-click any comparable listing (or queued item) to inspect items and compare mod rolls side-by-side (`+N` / `-N` / `=` / `★` diffs, `iLvl` delta, `◀ Prev` / `Next ▶` navigation).
+- **Guided POESESSID Helper**: Built-in 3-step setup wizard with automatic clipboard capture (handles bare tokens, DevTools cookie rows, and Cookie headers) and live `pathofexile.com` verification.
+- **Complete User Guide**: Added `USER_GUIDE.md` with a direct **User Guide ↗** link in Settings.
+
+## [1.1.4] - 2026-12-19
+### Added
+- Added **♥ Support** (Buy Me a Coffee) button in the top toolbar and README badges.
+
+## [1.1.3] - 2026-12-19
+### Added
+- Added quiet periodic background update checks (default every 4 hours, configurable in Settings).
+
+## [1.1.2] - 2026-12-19
+### Changed
+- Whole-number price conversion now automatically selects the lowest numerical whole-number liquid currency using live league rates (e.g., `45 chaos` instead of `450 ex`).
+
+## [1.1.1] - 2026-12-19
+### Added
+- Whole-number currency ladder conversion (`Mirror → Divine → Chaos ↔ Exalted → Vaal/Alch/Regal`), live equivalent conversion display, and live `Orb of Annulment` rate syncing.
+
+## [1.1.0] - 2026-12-19
+### Added
+- **Native Windows Installer** (`PoE2PriceCompanion-Setup-X.Y.Z.exe` via Inno Setup 6) with per-user install (no UAC prompt), Start Menu / Desktop / Startup shortcuts, single-instance focus, taskbar AppUserModelID, and `%LOCALAPPDATA%` storage.
+- **In-App SHA-256 Verified Auto-Updater** powered by GitHub Releases.

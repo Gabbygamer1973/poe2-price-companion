@@ -221,6 +221,43 @@ class TestUpdater(unittest.TestCase):
             self.assertEqual(loaded.update_check_interval_hours, 6)
             self.assertEqual(loaded.skipped_update_version, "1.2.0")
 
+    def test_release_notes_extraction_and_fallback(self) -> None:
+        from scripts.generate_version_info import build_release_notes, extract_changelog_notes
+
+        sample_changelog = (
+            "# Changelog\n\n"
+            "## [1.6.0] - 2026-12-20\n"
+            "### Added\n"
+            "- **Cool Feature**: Does something useful.\n\n"
+            "## [1.5.0] - 2026-12-19\n"
+            "### Fixed\n"
+            "- Fixed a thing.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cl_path = Path(tmp) / "CHANGELOG.md"
+            cl_path.write_text(sample_changelog, encoding="utf-8")
+
+            extracted = extract_changelog_notes("v1.6.0", cl_path)
+            self.assertIn("### Added", extracted)
+            self.assertIn("Cool Feature", extracted)
+            self.assertNotIn("1.5.0", extracted)
+
+            self.assertEqual(extract_changelog_notes("1.9.9", cl_path), "")
+
+            with mock.patch("scripts.generate_version_info._git_previous_tag", return_value="v1.5.0"):
+                notes = build_release_notes("1.6.0", cl_path)
+            self.assertIn("Cool Feature", notes)
+            self.assertIn("compare/v1.5.0...v1.6.0", notes)
+
+            with (
+                mock.patch("scripts.generate_version_info._git_previous_tag", return_value="v1.5.0"),
+                mock.patch("subprocess.check_output", return_value="- Fix quick crash\n- Tweak UI\n"),
+            ):
+                fallback = build_release_notes("1.5.1", cl_path)
+            self.assertIn("### What's Changed", fallback)
+            self.assertIn("- Fix quick crash", fallback)
+            self.assertIn("compare/v1.5.0...v1.5.1", fallback)
+
 
 if __name__ == "__main__":
     unittest.main()

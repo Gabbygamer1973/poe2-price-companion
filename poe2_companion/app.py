@@ -1034,7 +1034,7 @@ class UpdateDialog(tk.Toplevel):
             style="Dark.Vertical.TScrollbar",
         )
         notes_text.configure(yscrollcommand=notes_scroll.set)
-        notes_text.insert("1.0", info.release_notes or "No release notes provided.")
+        self._render_markdown_notes(notes_text, info.release_notes or "No release notes provided.")
         notes_text.configure(state="disabled")
         notes_text.pack(side="left", fill="both", expand=True)
         notes_scroll.pack(side="right", fill="y", padx=(0, 2), pady=2)
@@ -1110,6 +1110,44 @@ class UpdateDialog(tk.Toplevel):
                 size="md",
             )
             self.install_btn.pack(side="right")
+
+    @staticmethod
+    def _render_markdown_notes(widget: tk.Text, markdown_text: str) -> None:
+        """Render lightweight Markdown headings, bold, code, and bullets cleanly in UpdateDialog."""
+        import re as _re
+
+        widget.tag_configure("heading", foreground=COLORS["gold"], font=("Segoe UI Semibold", 10))
+        widget.tag_configure("bold", foreground="#ffffff", font=("Segoe UI Semibold", 9))
+        widget.tag_configure("code", foreground=COLORS["accent"], font=("Consolas", 8))
+        widget.tag_configure("muted", foreground=COLORS["muted"], font=("Segoe UI", 8))
+
+        token_re = _re.compile(r"(\*\*[^*]+\*\*|`[^`]+`)")
+        for raw_line in markdown_text.splitlines():
+            line = raw_line.rstrip()
+            stripped = line.strip()
+            if stripped == "---":
+                widget.insert("end", "\n")
+                continue
+            if stripped.startswith("#"):
+                heading_txt = stripped.lstrip("#").strip()
+                widget.insert("end", heading_txt + "\n", ("heading",))
+                continue
+            if stripped.startswith(("- ", "* ")):
+                line = "  •  " + stripped[2:]
+            tag_default = ("muted",) if stripped.lower().startswith("**full changelog") else ()
+            pos = 0
+            for m in token_re.finditer(line):
+                if m.start() > pos:
+                    widget.insert("end", line[pos : m.start()], tag_default)
+                tok = m.group(0)
+                if tok.startswith("**"):
+                    widget.insert("end", tok[2:-2], ("bold",))
+                elif tok.startswith("`"):
+                    widget.insert("end", tok[1:-1], ("code",))
+                pos = m.end()
+            if pos < len(line):
+                widget.insert("end", line[pos:], tag_default)
+            widget.insert("end", "\n")
 
     def _skip_version(self) -> None:
         if self._downloading:

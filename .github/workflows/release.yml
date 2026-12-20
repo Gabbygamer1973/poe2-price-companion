@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -115,12 +117,20 @@ jobs:
             dist/PoE2PriceCompanion.exe
             dist/PoE2PriceCompanion.exe.sha256
 
+      - name: Generate release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          python scripts/generate_version_info.py --release-notes $env:APP_VERSION --notes-output build\release_notes.md
+          Get-Content build\release_notes.md
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           name: PoE 2 Price Companion ${{ github.ref_name }}
-          generate_release_notes: true
+          body_path: build/release_notes.md
+          generate_release_notes: false
           files: |
             dist/installer/PoE2PriceCompanion-Setup-*.exe
             dist/installer/PoE2PriceCompanion-Setup-*.exe.sha256
