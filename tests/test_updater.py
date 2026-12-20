@@ -210,10 +210,15 @@ class TestUpdater(unittest.TestCase):
     def test_config_persists_update_preferences(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.json"
-            cfg = AppConfig(auto_check_updates=False, skipped_update_version="1.2.0")
+            cfg = AppConfig(
+                auto_check_updates=False,
+                update_check_interval_hours=6,
+                skipped_update_version="1.2.0",
+            )
             cfg.save(cfg_path)
             loaded = AppConfig.load(cfg_path)
             self.assertFalse(loaded.auto_check_updates)
+            self.assertEqual(loaded.update_check_interval_hours, 6)
             self.assertEqual(loaded.skipped_update_version, "1.2.0")
 
 

@@ -436,7 +436,10 @@ class SettingsDialog(tk.Toplevel):
 
         r_sec("APPLICATION UPDATES")
         self.auto_updates_var = tk.BooleanVar(value=config.auto_check_updates)
-        r_chk("Check for updates automatically on startup", self.auto_updates_var)
+        r_chk("Auto-check updates (startup + background)", self.auto_updates_var)
+
+        self.update_interval_var = tk.StringVar(value=str(config.update_check_interval_hours))
+        r_fld("Check interval (hrs):", self._entry(right_col, self.update_interval_var))
 
         # Footer Buttons
         tk.Frame(outer, bg=COLORS["border"], height=1).pack(fill="x", pady=(12, 10))
@@ -499,6 +502,7 @@ class SettingsDialog(tk.Toplevel):
             good_ex = max(1.0, float(self.good_ex_var.get().strip()))
             bighit_ex = max(good_ex, float(self.bighit_ex_var.get().strip()))
             stale_hrs = max(1, min(720, int(self.stale_hours_var.get().strip())))
+            update_hrs = max(1, min(168, int(self.update_interval_var.get().strip())))
         except ValueError:
             messagebox.showerror("Invalid Number", "Please enter valid numeric values.", parent=self)
             return
@@ -531,6 +535,7 @@ class SettingsDialog(tk.Toplevel):
         self.config.stale_hours = stale_hrs
         self.config.poesessid = self.poesessid_var.get().strip()
         self.config.auto_check_updates = self.auto_updates_var.get()
+        self.config.update_check_interval_hours = update_hrs
         self.config.save()
 
         self.parent_app.on_settings_saved()
@@ -790,6 +795,7 @@ class PoE2CompanionApp:
         self.client = PoE2TradeClient(self.config)
         self._available_update: Optional[UpdateInfo] = None
         self._checking_updates: bool = False
+        self._update_check_after_id: Optional[str] = None
 
         self.entries: List[QueueEntry] = []
         self.entries_by_id: Dict[int, QueueEntry] = {}
@@ -850,8 +856,7 @@ class PoE2CompanionApp:
         self._load_leagues_async(force=False)
         self._poll_clipboard()
         self._keep_on_top_tick()
-        if self.config.auto_check_updates:
-            self.root.after(1800, lambda: self.check_for_updates_async(manual=False))
+        self._schedule_periodic_update_check(initial=True)
 
     def _setup_window(self) -> None:
         self.root.title(APP_NAME)
@@ -1892,6 +1897,32 @@ class PoE2CompanionApp:
         self._modal_open = True
         dlg = UpdateDialog(self, info)
         dlg.bind("<Destroy>", lambda e: setattr(self, "_modal_open", False) if e.widget is dlg else None)
+
+    def _schedule_periodic_update_check(self, *, initial: bool = False) -> None:
+        """Schedule startup and recurring background update checks."""
+        if self._update_check_after_id is not None:
+            try:
+                self.root.after_cancel(self._update_check_after_id)
+            except tk.TclError:
+                pass
+            self._update_check_after_id = None
+
+        if not self.config.auto_check_updates:
+            return
+
+        if initial:
+            delay_ms = 1800
+        else:
+            hours = max(1, min(168, int(getattr(self.config, "update_check_interval_hours", 4) or 4)))
+            delay_ms = hours * 3600 * 1000
+        self._update_check_after_id = self.root.after(delay_ms, self._periodic_update_check_tick)
+
+    def _periodic_update_check_tick(self) -> None:
+        self._update_check_after_id = None
+        if not self.config.auto_check_updates:
+            return
+        self.check_for_updates_async(manual=False)
+        self._schedule_periodic_update_check(initial=False)
 
     def check_for_updates_async(self, manual: bool = False) -> None:
         """Check GitHub Releases in a background thread for a newer version."""
@@ -3194,6 +3225,7 @@ class PoE2CompanionApp:
         if hasattr(self, "my_account_var"):
             self.my_account_var.set(self.config.account_name)
         self._refresh_rates_badge()
+        self._schedule_periodic_update_check(initial=False)
         self.recalculate_all_estimates(quiet=False)
 
     def recalculate_all_estimates(self, quiet: bool = False) -> None:
@@ -3280,6 +3312,12 @@ class PoE2CompanionApp:
                 self.insp_range_lbl.configure(text=message)
 
     def _on_close(self) -> None:
+        if self._update_check_after_id is not None:
+            try:
+                self.root.after_cancel(self._update_check_after_id)
+            except tk.TclError:
+                pass
+            self._update_check_after_id = None
         self._capture_full_window_size()
         self._stop_event.set()
         self._save_queue()

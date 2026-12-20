@@ -113,6 +113,7 @@ class AppConfig:
     stale_hours: int = 24
     poesessid: str = ""
     auto_check_updates: bool = True
+    update_check_interval_hours: int = 4
     skipped_update_version: str = ""
     user_agent: str = f"OAuth poe2-price-companion/{__version__} (local-desktop-tool)"
     currency_rates: Dict[str, float] = field(
