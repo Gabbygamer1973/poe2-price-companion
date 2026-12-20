@@ -52,15 +52,17 @@ class TestPricing(unittest.TestCase):
         est = estimate_price(self.item, result, self.config)
         self.assertIsNotNone(est)
         assert est is not None
-        # Deduplicated to 6 sellers, skipped lowest 1 (PriceFixerBot), median of [18,20,20,22,25]=20, -10% = 18
-        self.assertEqual(est.suggested_currency, "exalted")
-        self.assertEqual(est.suggested_amount, 18.0)
-        self.assertEqual(est.paste_number, "18")
-        self.assertEqual(est.paste_note, "~price 18 exalted")
+        # Deduplicated to 6 sellers, skipped lowest 1 (PriceFixerBot), median of [18,20,20,22,25]=20, -10% = 18 ex
+        # At default 1 chaos = 2 ex, lowest numerical whole conversion is 9 chaos (18 ex equivalent)
+        self.assertEqual(est.suggested_currency, "chaos")
+        self.assertEqual(est.suggested_amount, 9.0)
+        self.assertEqual(est.paste_number, "9")
+        self.assertEqual(est.paste_note, "~price 9 chaos")
         self.assertEqual(est.confidence, "High")
 
-    def test_converts_fractional_divines_to_whole_exalts_by_default(self):
-        # After skipping lowest outlier (1.5), trimmed is [1.8, 2.0, 2.0, 2.5] -> median 2.0 div, -10% = 1.8 div -> 216 ex
+    def test_converts_fractional_divines_to_lowest_numerical_whole_currency(self):
+        # After skipping lowest outlier (1.5), trimmed is [1.8, 2.0, 2.0, 2.5] -> median 2.0 div, -10% = 1.8 div (216 ex)
+        # At default 1 div = 120 ex, 1 chaos = 2 ex: lowest numerical whole conversion is 108 chaos (instead of 216 ex)
         listings = [
             TradeListing("1", 1.5, "divine", "SellerA", "2026-12-19T10:00:00Z"),
             TradeListing("2", 1.8, "divine", "SellerB", "2026-12-19T10:01:00Z"),
@@ -77,14 +79,14 @@ class TestPricing(unittest.TestCase):
         est = estimate_price(self.item, result, self.config)
         self.assertIsNotNone(est)
         assert est is not None
-        self.assertEqual(est.suggested_currency, "exalted")
-        self.assertEqual(est.suggested_amount, 216.0)
-        self.assertEqual(est.paste_number, "216")
-        self.assertEqual(est.paste_note, "~price 216 exalted")
+        self.assertEqual(est.suggested_currency, "chaos")
+        self.assertEqual(est.suggested_amount, 108.0)
+        self.assertEqual(est.paste_number, "108")
+        self.assertEqual(est.paste_note, "~price 108 chaos")
         self.assertIn("1.8 div", est.note)
         equiv = format_currency_equivalents(est, self.config)
         self.assertIn("1.8 div", equiv)
-        self.assertIn("108 chaos", equiv)
+        self.assertIn("216 ex", equiv)
 
     def test_keeps_whole_divines_when_near_integer_or_fractional_mode_enabled(self):
         # Exact whole median with 0% undercut stays whole divines
@@ -139,7 +141,7 @@ class TestPricing(unittest.TestCase):
         self.assertAlmostEqual(est_frac.suggested_amount, 2.7, places=1)
         self.assertEqual(est_frac.paste_note, "~price 2.7 divine")
 
-    def test_whole_number_conversion_works_down_entire_currency_ladder(self):
+    def test_whole_number_conversion_picks_lowest_numerical_down_ladder(self):
         rates = {
             "mirror": 150000.0,
             "divine": 120.0,
@@ -151,25 +153,30 @@ class TestPricing(unittest.TestCase):
             "regal": 0.25,
         }
 
-        # 0.5 mirror (75,000 ex) -> 625 div
+        # 0.5 mirror (75,000 ex) -> 625 div (lowest numerical whole currency)
         cur, amt, _ex, conv = choose_whole_number_price(75000.0, "mirror", rates)
         self.assertEqual((cur, amt), ("divine", 625.0))
         self.assertEqual(conv, ("mirror", 0.5))
 
-        # 1.8 div (216 ex) -> 216 ex
+        # 1.8 div (216 ex) at 4 ex/chaos -> 54 chaos (lowest numerical, instead of 216 ex)
         cur, amt, _ex, conv = choose_whole_number_price(216.0, "divine", rates)
-        self.assertEqual((cur, amt), ("exalted", 216.0))
+        self.assertEqual((cur, amt), ("chaos", 54.0))
         self.assertEqual(conv, ("divine", 1.8))
 
-        # 1.5 annul (22.5 ex) -> 22 ex (banker's rounding to closest whole exalt)
+        # 1.5 annul (22.5 ex) -> 5.625 chaos (not close to whole) -> 22 ex
         cur, amt, _ex, conv = choose_whole_number_price(22.5, "annul", rates)
         self.assertEqual((cur, amt), ("exalted", 22.0))
         self.assertEqual(conv, ("annul", 1.5))
 
-        # 2.7 chaos (10.8 ex at 4 ex/chaos) -> 11 ex
+        # 2.7 chaos (10.8 ex at 4 ex/chaos) -> 2.7 chaos not whole -> 11 ex
         cur, amt, _ex, conv = choose_whole_number_price(10.8, "chaos", rates)
         self.assertEqual((cur, amt), ("exalted", 11.0))
         self.assertEqual(conv, ("chaos", 2.7))
+
+        # 20 ex at 4 ex/chaos -> 5 chaos (lowest numerical whole currency!)
+        cur, amt, _ex, conv = choose_whole_number_price(20.0, "exalted", rates)
+        self.assertEqual((cur, amt), ("chaos", 5.0))
+        self.assertEqual(conv, ("exalted", 20.0))
 
         # 0.5 ex -> 1 vaal, 0.25 ex -> 1 alch
         cur, amt, _ex, conv = choose_whole_number_price(0.5, "exalted", rates)
@@ -180,11 +187,14 @@ class TestPricing(unittest.TestCase):
         self.assertEqual((cur, amt), ("alch", 1.0))
         self.assertEqual(conv, ("exalted", 0.25))
 
-        # If league economy has chaos < exalted (e.g. 1 chaos = 0.5 ex), 1.5 ex -> 3 chaos
+        # If league economy has chaos < exalted (e.g. 1 chaos = 0.5 ex), 1.5 ex -> 3 chaos, 10 ex -> 10 ex
         flipped_rates = {**rates, "chaos": 0.5}
         cur, amt, _ex, conv = choose_whole_number_price(1.5, "exalted", flipped_rates)
         self.assertEqual((cur, amt), ("chaos", 3.0))
         self.assertEqual(conv, ("exalted", 1.5))
+        cur, amt, _ex, conv = choose_whole_number_price(10.0, "exalted", flipped_rates)
+        self.assertEqual((cur, amt), ("exalted", 10.0))
+        self.assertIsNone(conv)
 
     def test_uses_live_synced_currency_rates_for_conversions_and_ranges(self):
         cfg = AppConfig(pricing_strategy="undercut_median", undercut_percent=10.0, skip_outliers=1)
@@ -207,12 +217,12 @@ class TestPricing(unittest.TestCase):
         est = estimate_price(self.item, result, cfg)
         self.assertIsNotNone(est)
         assert est is not None
-        # 1.8 div at live 250 ex/div = 450 ex (not 216 ex!)
-        self.assertEqual(est.suggested_currency, "exalted")
-        self.assertEqual(est.suggested_amount, 450.0)
+        # 1.8 div at live 250 ex/div & 10 ex/chaos -> 45 chaos (lowest numerical whole conversion, vs 450 ex!)
+        self.assertEqual(est.suggested_currency, "chaos")
+        self.assertEqual(est.suggested_amount, 45.0)
         equiv = format_currency_equivalents(est, cfg)
         self.assertIn("1.8 div", equiv)
-        self.assertIn("45 chaos", equiv)
+        self.assertIn("450 ex", equiv)
         # Market range uses live 250 ex/div (1.8 div - 2.5 div)
         self.assertEqual(est.format_range(250.0), "1.8 div – 2.5 div")
 

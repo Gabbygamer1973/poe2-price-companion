@@ -154,74 +154,90 @@ def choose_whole_number_price(
     dominant_currency: str = "",
     snap_tolerance: float = 0.05,
 ) -> Tuple[str, float, float, Optional[Tuple[str, float]]]:
-    """Choose the closest whole-number currency and amount across the currency ladder.
+    """Choose the lowest numerical whole-number currency & amount across the live currency ladder.
 
-    Steps down cleanly through liquid currencies when the preferred currency would be
-    fractional (e.g. 0.5 mirror -> div, 1.8 div -> ex, 2.7 chaos -> ex, 1.5 annul -> ex,
-    1.5 ex -> chaos when chaos < ex, or < 1 ex -> vaal/alch/regal).
+    Evaluates liquid trade currencies (mirror, divine, chaos, exalted — plus dominant_currency
+    if mapped, and vaal/alch/regal when target_ex < 1 ex) sorted by descending live exchange rate
+    (highest value per orb = lowest numerical quantity). Picks the first currency that yields a
+    whole number >= 1 within `snap_tolerance` (5%) of `target_ex` (or >= 10 units).
+
+    Examples (at live rates 1 div = 250 ex, 1 chaos = 10 ex):
+      - 450 ex (1.8 div) -> 45 chaos (instead of 450 ex)
+      - 250 ex (1.0 div) -> 1 div
+      - 40 ex            -> 4 chaos (instead of 40 ex)
+      - 25 ex (2.5 ch)   -> 25 ex (2.5 chaos is not close to whole)
+      - 0.5 ex           -> 1 vaal
 
     Returns:
         (currency, amount, exalted_value, converted_from)
-        where `converted_from` is `(orig_currency, orig_fractional_amount)` if stepped down.
+        where `converted_from` is `(orig_currency, orig_fractional_amount)` if converted.
     """
     pref = preferred_currency.lower().strip()
     pref_rate = float(rates.get(pref, 0.0) or 0.0)
-    if pref_rate <= 0 or target_ex <= 0:
-        amt = _round_clean_price(max(1.0, target_ex), "exalted", whole_numbers=True)
+    if target_ex <= 0:
+        amt = _round_clean_price(1.0, "exalted", whole_numbers=True)
         return "exalted", amt, amt, None
 
-    raw_amt = target_ex / pref_rate
-    nearest = max(1, round(raw_amt))
-    rel_err = abs(raw_amt - nearest) / raw_amt if raw_amt > 0 else 1.0
-
-    # Keep preferred currency if already within snap_tolerance of a whole number (or >= 10 units)
-    if raw_amt >= 0.95 and (rel_err <= snap_tolerance or raw_amt >= 10.0):
-        return pref, float(nearest), float(nearest) * pref_rate, None
-
-    # Build ordered step-down candidates strictly smaller than preferred currency
-    candidates: List[str] = []
-    if pref == "mirror":
-        candidates.extend(["divine", "exalted", "chaos"])
-    elif pref == "divine":
-        if dominant_currency == "chaos":
-            candidates.extend(["chaos", "exalted"])
-        else:
-            candidates.extend(["exalted", "chaos"])
-    else:
-        candidates.extend(["exalted", "chaos"])
-
-    # For sub-1-exalt items, also allow stepping down into standard sub-exalt orbs
+    # Liquid trade pool (tie-breaker priority prefers standard liquid currencies on equal rates)
+    tie_priority = {
+        "mirror": 0,
+        "divine": 1,
+        "exalted": 2,
+        "chaos": 3,
+        "annul": 4,
+        "vaal": 5,
+        "alch": 6,
+        "regal": 7,
+    }
+    pool: List[str] = ["mirror", "divine", "chaos", "exalted"]
+    dom = dominant_currency.lower().strip()
+    if dom and dom not in pool and float(rates.get(dom, 0.0) or 0.0) > 0:
+        pool.append(dom)
+    if pref and pref not in pool and pref_rate > 0:
+        pool.append(pref)
     if target_ex < 0.95:
         for sub_cur in ("vaal", "alch", "regal"):
-            if sub_cur not in candidates:
-                candidates.append(sub_cur)
+            if sub_cur not in pool:
+                pool.append(sub_cur)
 
-    best_choice: Optional[Tuple[float, int, str, float, float]] = None
-    for priority_idx, cand in enumerate(candidates):
-        if cand == pref:
-            continue
-        cand_rate = float(rates.get(cand, 0.0) or 0.0)
-        if cand_rate <= 0 or cand_rate >= pref_rate:
-            continue
-        cand_raw = target_ex / cand_rate
-        if cand_raw < 0.75:
-            continue
-        cand_whole = max(1, round(cand_raw))
-        cand_err = abs(cand_raw - cand_whole) / cand_raw
-        # Prefer first candidate that achieves <= snap_tolerance; otherwise pick lowest error
-        if cand_err <= snap_tolerance and target_ex >= 0.95:
-            return cand, float(cand_whole), float(cand_whole) * cand_rate, (pref, round(raw_amt, 2))
-        if cand_err < rel_err:
-            score = (round(cand_err, 4), priority_idx, cand, float(cand_whole), float(cand_whole) * cand_rate)
-            if best_choice is None or (score[0], score[1]) < (best_choice[0], best_choice[1]):
-                best_choice = score
+    # Filter to currencies with positive live rates and sort descending by rate (= lowest number first)
+    ranked = [
+        (float(rates[c]), tie_priority.get(c, 99), c)
+        for c in pool
+        if float(rates.get(c, 0.0) or 0.0) > 0
+    ]
+    ranked.sort(key=lambda item: (-item[0], item[1]))
 
-    if best_choice is not None:
-        _, _, cand, cand_amt, cand_ex = best_choice
-        return cand, cand_amt, cand_ex, (pref, round(raw_amt, 2))
+    best_fallback: Optional[Tuple[float, float, int, str, float, float]] = None
+    for rate, prio, cur in ranked:
+        raw_amt = target_ex / rate
+        if raw_amt < 0.75:
+            continue
+        nearest = max(1, round(raw_amt))
+        rel_err = abs(raw_amt - nearest) / raw_amt
 
-    # Fallback: keep nearest whole integer in preferred currency
-    return pref, float(nearest), float(nearest) * pref_rate, None
+        if raw_amt >= 0.95 and (rel_err <= snap_tolerance or raw_amt >= 10.0):
+            converted: Optional[Tuple[str, float]] = None
+            if pref and cur != pref and pref_rate > 0:
+                converted = (pref, round(target_ex / pref_rate, 2))
+            return cur, float(nearest), float(nearest) * rate, converted
+
+        # Track lowest-error whole fallback (tie-break by highest rate / lowest number)
+        cand = (round(rel_err, 4), -rate, prio, cur, float(nearest), float(nearest) * rate)
+        if best_fallback is None or cand[:3] < best_fallback[:3]:
+            best_fallback = cand
+
+    if best_fallback is not None:
+        _, _, _, cur, amt, ex_val = best_fallback
+        converted = (
+            (pref, round(target_ex / pref_rate, 2))
+            if pref and cur != pref and pref_rate > 0
+            else None
+        )
+        return cur, amt, ex_val, converted
+
+    amt = _round_clean_price(max(1.0, target_ex), "exalted", whole_numbers=True)
+    return "exalted", amt, amt, None
 
 
 def estimate_price(
