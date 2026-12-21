@@ -1,6 +1,6 @@
 """Path of Exile 2 Price Companion — ToS-safe clipboard appraisal tool."""
 
-__version__ = "1.5.1"
+__version__ = "1.5.2"
 
 APP_NAME = "PoE 2 Price Companion"
 APP_PUBLISHER = "Gabbygamer1973"

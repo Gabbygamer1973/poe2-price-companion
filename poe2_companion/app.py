@@ -2421,6 +2421,7 @@ class PoE2CompanionApp:
         self._update_check_after_id: Optional[str] = None
         self._rate_sync_after_id: Optional[str] = None
         self._listings_refresh_after_id: Optional[str] = None
+        self._sold_verify_after_id: Optional[str] = None
         self._hotkey_manager = GlobalHotkeyManager()
         self._tray_icon: Optional[SystemTrayIcon] = None
         self._sold_timeframe: str = "All"  # Today | 7d | All
@@ -4402,7 +4403,8 @@ class PoE2CompanionApp:
                     max_items=40,
                     status_cb=lambda msg: self.root.after(0, self._set_listings_progress, msg),
                 )
-                self.root.after(0, self._apply_my_listings, acct, total, listings, url)
+                all_live_ids = list(self.client.last_my_listing_ids)
+                self.root.after(0, self._apply_my_listings, acct, total, listings, url, all_live_ids)
             except TradeAPIError as exc:
                 self.root.after(
                     0, self._set_listings_progress, f"Refresh failed: {exc}", COLORS["red"]
@@ -4417,7 +4419,12 @@ class PoE2CompanionApp:
         threading.Thread(target=_task, daemon=True).start()
 
     def _apply_my_listings(
-        self, acct: str, total: int, listings: List[MyListing], url: str
+        self,
+        acct: str,
+        total: int,
+        listings: List[MyListing],
+        url: str,
+        all_live_ids: Optional[List[str]] = None,
     ) -> None:
         self.my_account_var.set(acct)
         self.my_listings = listings
@@ -4456,11 +4463,15 @@ class PoE2CompanionApp:
         if self._listings_sort[0]:
             self._sort_my_listings_by(self._listings_sort[0], toggle=False)
 
-        # Diff against previous snapshot to detect sold/removed items
+        # Diff against previous snapshot to detect genuinely sold items (2-poll confirmed)
         snap_rows = [
             {
                 "listing_id": ml.listing_id,
+                "item_id": ml.item_id,
                 "display_name": ml.display_name,
+                "base_type": ml.base_type,
+                "item_level": ml.item_level,
+                "indexed": ml.indexed,
                 "amount": ml.amount,
                 "currency": ml.currency,
                 "stash_name": ml.stash_name,
@@ -4468,10 +4479,21 @@ class PoE2CompanionApp:
             for ml in listings
         ]
         newly_sold, full_sold = diff_and_save_listings_snapshot(
-            self.config.league, acct, snap_rows
+            self.config.league,
+            acct,
+            snap_rows,
+            all_live_ids=all_live_ids,
+            total_live=total,
+            confirm_misses=2,
         )
         self.sold_history = full_sold
         self._render_sold_history()
+
+        pending_cnt = len(load_listings_snapshot().get("pending_missing", {}))
+        if pending_cnt > 0:
+            self._schedule_sold_verify_check()
+        else:
+            self._cancel_sold_verify_check()
 
         now_lbl = datetime.now().strftime("%H:%M:%S")
         summary = f"{total} Live  ·  {stale_count} Stale (>{self.config.stale_hours}h)  ·  Updated {now_lbl}"
@@ -4625,12 +4647,35 @@ class PoE2CompanionApp:
             self._refresh_my_listings_async()
         self._schedule_periodic_listings_refresh()
 
+    def _cancel_sold_verify_check(self) -> None:
+        if self._sold_verify_after_id is not None:
+            try:
+                self.root.after_cancel(self._sold_verify_after_id)
+            except tk.TclError:
+                pass
+            self._sold_verify_after_id = None
+
+    def _schedule_sold_verify_check(self) -> None:
+        """Schedule a single 45s follow-up check to confirm potential sales and filter API blips."""
+        self._cancel_sold_verify_check()
+        self._sold_verify_after_id = self.root.after(45_000, self._sold_verify_tick)
+
+    def _sold_verify_tick(self) -> None:
+        self._sold_verify_after_id = None
+        if (self.config.account_name or self.config.poesessid) and not self._refreshing_listings:
+            self._refresh_my_listings_async()
+
     def _clear_sold_history(self) -> None:
+        self._cancel_sold_verify_check()
         self.sold_history = []
         snap_rows = [
             {
                 "listing_id": ml.listing_id,
+                "item_id": ml.item_id,
                 "display_name": ml.display_name,
+                "base_type": ml.base_type,
+                "item_level": ml.item_level,
+                "indexed": ml.indexed,
                 "amount": ml.amount,
                 "currency": ml.currency,
                 "stash_name": ml.stash_name,
@@ -4644,7 +4689,12 @@ class PoE2CompanionApp:
         except OSError:
             pass
         if snap_rows and self.config.account_name:
-            diff_and_save_listings_snapshot(self.config.league, self.config.account_name, snap_rows)
+            diff_and_save_listings_snapshot(
+                self.config.league,
+                self.config.account_name,
+                snap_rows,
+                all_live_ids=list(self.client.last_my_listing_ids) or None,
+            )
         self._render_sold_history()
         self._set_status("Cleared sold items history.")
 
@@ -5981,7 +6031,12 @@ class PoE2CompanionApp:
         self._quit_app()
 
     def _quit_app(self) -> None:
-        for attr in ("_update_check_after_id", "_rate_sync_after_id", "_listings_refresh_after_id"):
+        for attr in (
+            "_update_check_after_id",
+            "_rate_sync_after_id",
+            "_listings_refresh_after_id",
+            "_sold_verify_after_id",
+        ):
             aid = getattr(self, attr, None)
             if aid is not None:
                 try:

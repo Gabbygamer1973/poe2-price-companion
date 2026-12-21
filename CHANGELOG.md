@@ -2,6 +2,15 @@
 
 All notable changes to **PoE 2 Price Companion** are documented in this file.
 
+## [1.5.2] - 2026-12-21
+### Fixed
+- **False "Item Sold!" Popups**: Overhauled My Listings sold-item detection with 5 layers of protection:
+  - Checks all live `poe2trade` search IDs (up to 100) instead of only the top 40 fetched rows, and ignores older tail items rolling past #100 on large shops (>100 listings).
+  - Deduplicates re-priced, moved, and re-indexed items using GGG's stable `item_id` and item fingerprints so changing a price never triggers a fake sale.
+  - Requires **2-poll confirmation** with an automatic 45-second follow-up verification check so transient GGG trade indexer blips recover silently.
+  - Guards against empty API responses, ≥50% sudden drops, and bulk stash-tab unlisting (≥5 items from the same tab disappearing at once).
+  - Self-heals **Sold History** automatically if a previously mis-logged `listing_id` shows up live again.
+
 ## [1.5.1] - 2026-12-19
 ### Added
 - **In-App Start with Windows Toggle**: Enable or disable launching automatically on Windows sign-in directly under **Settings → Windows Startup & System Tray** (`HKCU\...\Run`, synced with the Windows installer and legacy Startup shortcuts).

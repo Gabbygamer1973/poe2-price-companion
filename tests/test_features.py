@@ -112,19 +112,179 @@ Item Level: 81
         with tempfile.TemporaryDirectory() as tmp:
             snap = Path(tmp) / "snap.json"
             initial = [
-                {"listing_id": "a", "display_name": "Ring A", "amount": 5, "currency": "exalted", "stash_name": "Tab1"},
-                {"listing_id": "b", "display_name": "Belt B", "amount": 20, "currency": "exalted", "stash_name": "Tab1"},
+                {
+                    "listing_id": "a",
+                    "item_id": "item_a",
+                    "display_name": "Ring A",
+                    "base_type": "Ruby Ring",
+                    "item_level": 80,
+                    "indexed": "2026-12-20T12:00:00Z",
+                    "amount": 5,
+                    "currency": "exalted",
+                    "stash_name": "Tab1",
+                },
+                {
+                    "listing_id": "b",
+                    "item_id": "item_b",
+                    "display_name": "Belt B",
+                    "base_type": "Utility Belt",
+                    "item_level": 82,
+                    "indexed": "2026-12-20T12:05:00Z",
+                    "amount": 20,
+                    "currency": "exalted",
+                    "stash_name": "Tab1",
+                },
             ]
-            sold1, hist1 = diff_and_save_listings_snapshot("Conquerors", "Acct#1234", initial, path=snap)
+            sold1, hist1 = diff_and_save_listings_snapshot(
+                "Conquerors", "Acct#1234", initial, all_live_ids=["a", "b"], total_live=2, path=snap
+            )
             self.assertEqual(sold1, [])
             self.assertEqual(hist1, [])
 
-            # Belt B disappeared -> detected as sold!
+            # 1st miss -> pending verification (does not immediately fire false toast)
             after = [initial[0]]
-            sold2, hist2 = diff_and_save_listings_snapshot("Conquerors", "Acct#1234", after, path=snap)
+            sold_pending, hist_pending = diff_and_save_listings_snapshot(
+                "Conquerors", "Acct#1234", after, all_live_ids=["a"], total_live=1, path=snap
+            )
+            self.assertEqual(sold_pending, [])
+            self.assertEqual(hist_pending, [])
+
+            # 2nd consecutive miss -> confirmed sold!
+            sold2, hist2 = diff_and_save_listings_snapshot(
+                "Conquerors", "Acct#1234", after, all_live_ids=["a"], total_live=1, path=snap
+            )
             self.assertEqual(len(sold2), 1)
             self.assertEqual(sold2[0]["display_name"], "Belt B")
             self.assertEqual(len(hist2), 1)
+
+            # Self-healing: if listing_id "b" ever shows up live again, prune it from sold_history
+            sold_heal, hist_heal = diff_and_save_listings_snapshot(
+                "Conquerors", "Acct#1234", initial, all_live_ids=["a", "b"], total_live=2, path=snap
+            )
+            self.assertEqual(sold_heal, [])
+            self.assertEqual(hist_heal, [])
+
+    def test_sold_detection_ignores_false_positives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "snap.json"
+            base_items = [
+                {
+                    "listing_id": f"lid_{i}",
+                    "item_id": f"iid_{i}",
+                    "display_name": f"Item {i}",
+                    "base_type": "Ruby Ring",
+                    "item_level": 75 + i,
+                    "indexed": f"2026-12-20T12:{i:02d}:00Z",
+                    "amount": 10 + i,
+                    "currency": "exalted",
+                    "stash_name": "Shop",
+                }
+                for i in range(1, 6)
+            ]
+            all_ids = [x["listing_id"] for x in base_items]
+            diff_and_save_listings_snapshot(
+                "Conquerors", "Acct#1234", base_items, all_live_ids=all_ids, total_live=5, path=snap
+            )
+
+            # 1. Item pushed past top-40 fetch cap but STILL in all_live_ids -> NOT sold
+            sold, _ = diff_and_save_listings_snapshot(
+                "Conquerors",
+                "Acct#1234",
+                base_items[1:],  # lid_1 not fetched in top 40
+                all_live_ids=all_ids,  # still live in search results!
+                total_live=5,
+                confirm_misses=1,
+                path=snap,
+            )
+            self.assertEqual(sold, [])
+
+            # 2. Item re-priced (new listing_id, same item_id) -> NOT sold
+            repriced = list(base_items[1:]) + [{**base_items[0], "listing_id": "lid_1_repriced", "amount": 8}]
+            sold, _ = diff_and_save_listings_snapshot(
+                "Conquerors",
+                "Acct#1234",
+                repriced,
+                all_live_ids=[x["listing_id"] for x in repriced],
+                total_live=5,
+                confirm_misses=1,
+                path=snap,
+            )
+            self.assertEqual(sold, [])
+
+            # 3. Item re-indexed with no item_id match but same fingerprint -> NOT sold
+            reindexed = list(repriced[:-1]) + [
+                {**repriced[-1], "listing_id": "lid_1_reindexed", "item_id": "new_iid"}
+            ]
+            sold, _ = diff_and_save_listings_snapshot(
+                "Conquerors",
+                "Acct#1234",
+                reindexed,
+                all_live_ids=[x["listing_id"] for x in reindexed],
+                total_live=5,
+                confirm_misses=1,
+                path=snap,
+            )
+            self.assertEqual(sold, [])
+
+            # 4. Transient empty API outage -> NOT sold, snapshot preserved
+            sold, _ = diff_and_save_listings_snapshot(
+                "Conquerors",
+                "Acct#1234",
+                [],
+                all_live_ids=[],
+                total_live=0,
+                confirm_misses=1,
+                path=snap,
+            )
+            self.assertEqual(sold, [])
+
+            # 5. Transient 1-poll blip recovers cleanly on 2nd poll -> NOT sold
+            without_one = reindexed[1:]
+            sold_a, _ = diff_and_save_listings_snapshot(
+                "Conquerors",
+                "Acct#1234",
+                without_one,
+                all_live_ids=[x["listing_id"] for x in without_one],
+                total_live=4,
+                confirm_misses=2,
+                path=snap,
+            )
+            self.assertEqual(sold_a, [])
+            sold_b, _ = diff_and_save_listings_snapshot(
+                "Conquerors",
+                "Acct#1234",
+                reindexed,
+                all_live_ids=[x["listing_id"] for x in reindexed],
+                total_live=5,
+                confirm_misses=2,
+                path=snap,
+            )
+            self.assertEqual(sold_b, [])
+
+            # 6. >100 listing truncation: oldest item (lid_1_reindexed, 12:01) rolls past slot #100 -> NOT sold
+            newer_only = reindexed[:-1]
+            sold_trunc, _ = diff_and_save_listings_snapshot(
+                "Conquerors",
+                "Acct#1234",
+                newer_only,
+                all_live_ids=[x["listing_id"] for x in newer_only],
+                total_live=150,  # truncated search!
+                confirm_misses=1,
+                path=snap,
+            )
+            self.assertEqual(sold_trunc, [])
+
+            # 7. Bulk stash-tab drop (>=50% of tracked listings vanish at once) -> NOT sold
+            sold_bulk, _ = diff_and_save_listings_snapshot(
+                "Conquerors",
+                "Acct#1234",
+                [newer_only[0]],
+                all_live_ids=[newer_only[0]["listing_id"]],
+                total_live=1,
+                confirm_misses=1,
+                path=snap,
+            )
+            self.assertEqual(sold_bulk, [])
 
     def test_per_category_instant_rule_and_custom_priority_mods(self):
         cfg = AppConfig(

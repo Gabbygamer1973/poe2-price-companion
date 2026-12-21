@@ -117,6 +117,7 @@ class MyListing:
     is_instant_buyout: bool = False
     gold_fee: Optional[int] = None
     raw_item: Dict[str, Any] = field(default_factory=dict)
+    item_id: str = ""
 
     @property
     def listing_type_label(self) -> str:
@@ -715,6 +716,7 @@ class PoE2TradeClient:
         self.valid_categories: Dict[str, str] = {}  # lower text -> category id
         self.valid_category_ids: set[str] = set()
         self.leagues: List[str] = ["Standard"]
+        self.last_my_listing_ids: List[str] = []
 
     def _headers(self, is_post: bool = False) -> Dict[str, str]:
         headers = {
@@ -1383,6 +1385,7 @@ class PoE2TradeClient:
         )
         qid = str(sresp.get("id", ""))
         ids = list(sresp.get("result", []))
+        self.last_my_listing_ids = list(ids)
         total = int(sresp.get("total", len(ids)))
         trade_url = (
             f"{BASE_URL}/trade2/search/poe2/{league_encoded}/{qid}"
@@ -1437,6 +1440,7 @@ class PoE2TradeClient:
                         is_instant_buyout=is_instant,
                         gold_fee=gold_fee,
                         raw_item=item_data,
+                        item_id=str(item_data.get("id") or ""),
                     )
                 )
 
