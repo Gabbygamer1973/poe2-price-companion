@@ -107,6 +107,54 @@ Item Level: 79
         rl.update_from_headers(headers)
         self.assertIn("2/5", rl.last_status)
 
+    def test_rate_limiter_prevents_1800s_penalty_and_fails_fast_on_long_cooldown(self):
+        import time as _time
+        from unittest import mock
+
+        from poe2_companion.trade_api import TradeAPIError
+
+        rl = RateLimiter()
+        # Simulate 28 requests sent over the last 240s on a 30:300:1800 heavy-penalty window
+        t0 = 10_000.0
+        with mock.patch("time.monotonic", return_value=t0):
+            for i in range(28):
+                rl._history_by_bucket.setdefault("search", __import__("collections").deque()).append(
+                    t0 - 240.0 + (i * 8.0)
+                )
+            # At 28/30 (safe_cap = 28), oldest slot at (t0 - 240) expires in 60s + 1.5s = 61.5s
+            # instead of blindly firing after 12s and triggering a 1800s ban!
+            rl.update_from_headers(
+                {
+                    "X-Rate-Limit-Ip": "5:10:60,15:60:120,30:300:1800",
+                    "X-Rate-Limit-Ip-State": "1:10:0,4:60:0,28:300:0",
+                },
+                bucket="search",
+            )
+            scheduled_wait = rl._next_allowed_by_bucket["search"] - t0
+            self.assertGreaterEqual(scheduled_wait, 60.0)
+            self.assertLessEqual(scheduled_wait, 65.0)
+
+            # Progressive pacing at 75% full (23/30) keeps steady sustainable spacing (~11.5s)
+            rl2 = RateLimiter()
+            rl2.update_from_headers(
+                {
+                    "X-Rate-Limit-Ip": "5:10:60,30:300:1800",
+                    "X-Rate-Limit-Ip-State": "1:10:0,23:300:0",
+                },
+                bucket="search",
+            )
+            pace_wait = rl2._next_allowed_by_bucket["search"] - t0
+            self.assertGreaterEqual(pace_wait, 10.0)
+            self.assertLessEqual(pace_wait, 13.0)
+
+            # If an external 429 imposes a 1800s penalty, wait_if_needed fails fast with clear countdown
+            rl3 = RateLimiter()
+            rl3.update_from_headers({"Retry-After": "1800"}, bucket="search")
+            with self.assertRaises(TradeAPIError) as ctx:
+                rl3.wait_if_needed(bucket="search")
+            self.assertEqual(ctx.exception.status_code, 429)
+            self.assertIn("30m", str(ctx.exception))
+
     def test_extract_poesessid_handles_bare_devtools_row_and_cookie_header(self):
         expected = "0123456789abcdef0123456789abcdef"
         # Bare 32-char hex

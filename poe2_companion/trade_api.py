@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -519,42 +520,79 @@ class TradeAPIError(Exception):
 
 
 class RateLimiter:
-    """Tracks GGG X-Rate-Limit-* headers per endpoint bucket and paces requests safely."""
+    """Sliding-window GGG X-Rate-Limit-* tracker that prevents triggering long 300s/1800s penalties."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._next_allowed_by_bucket: Dict[str, float] = {}
+        self._penalty_until_by_bucket: Dict[str, float] = {}
+        self._history_by_bucket: Dict[str, deque[float]] = {}
         self.last_status: str = "API Ready"
+
+    @staticmethod
+    def _format_wait(seconds: float) -> str:
+        secs = max(0, int(math.ceil(seconds)))
+        if secs >= 60:
+            mins, rem = divmod(secs, 60)
+            return f"{mins}m {rem:02d}s"
+        return f"{seconds:.1f}s"
+
+    def record_request(self, bucket: str = "default") -> None:
+        """Record the timestamp of an outgoing request for accurate sliding-window expiry math."""
+        now = time.monotonic()
+        with self._lock:
+            hist = self._history_by_bucket.setdefault(bucket, deque())
+            hist.append(now)
+            # Retain up to 15 minutes of timestamps per bucket
+            cutoff = now - 900.0
+            while hist and hist[0] < cutoff:
+                hist.popleft()
 
     def wait_if_needed(
         self, bucket: str = "default", status_cb: Optional[Callable[[str], None]] = None
     ) -> None:
         while True:
+            now = time.monotonic()
             with self._lock:
-                delay = self._next_allowed_by_bucket.get(bucket, 0.0) - time.monotonic()
+                penalty_rem = self._penalty_until_by_bucket.get(bucket, 0.0) - now
+                delay = self._next_allowed_by_bucket.get(bucket, 0.0) - now
+            # If GGG already imposed a long penalty (>60s, e.g. 1800s from external requests),
+            # fail fast with a clear countdown instead of wedging the worker thread for 30 minutes.
+            if penalty_rem > 60.0:
+                raise TradeAPIError(
+                    f"GGG rate-limit cooldown active ({self._format_wait(penalty_rem)} remaining) — "
+                    "wait for it to clear, then click Re-check.",
+                    status_code=429,
+                )
             if delay <= 0:
                 return
             if status_cb:
-                status_cb(f"Rate-limit pacing ({delay:.1f}s)...")
+                status_cb(f"Rate-limit pacing ({self._format_wait(delay)})...")
             time.sleep(min(delay, 0.5))
 
     def update_from_headers(self, headers: Any, bucket: str = "default") -> None:
-        """Inspect GGG rate-limit headers and schedule safe spacing for this bucket."""
+        """Inspect GGG rate-limit headers and compute exact sliding-window spacing for this bucket."""
         if headers is None:
             return
 
         now = time.monotonic()
         min_gap = 0.85  # Conservative baseline spacing between calls in the same bucket
         required_wait = min_gap
+        penalty_wait = 0.0
         status_parts: List[str] = []
 
         retry_after = headers.get("Retry-After")
         if retry_after:
             try:
-                required_wait = max(required_wait, float(retry_after) + 1.0)
-                status_parts.append(f"Retry-After {retry_after}s")
+                ra = float(retry_after) + 1.0
+                required_wait = max(required_wait, ra)
+                penalty_wait = max(penalty_wait, ra)
+                status_parts.append(f"Cooldown {self._format_wait(ra)}")
             except ValueError:
                 pass
+
+        with self._lock:
+            hist_snapshot = list(self._history_by_bucket.get(bucket, ()))
 
         for rule_hdr, state_hdr in (
             ("X-Rate-Limit-Ip", "X-Rate-Limit-Ip-State"),
@@ -567,27 +605,66 @@ class RateLimiter:
 
             rules = self._parse_triples(rules_raw)
             states = self._parse_triples(state_raw)
-            for (max_hits, period, _penalty), (cur_hits, _s_period, active_penalty) in zip(
+            for (max_hits, period, penalty), (cur_hits, _s_period, active_penalty) in zip(
                 rules, states
             ):
+                if max_hits <= 0 or period <= 0:
+                    continue
+
+                # Keep 2 slots of headroom on heavy-penalty/long windows (e.g. 30:300:1800) so we
+                # never hit max_hits and trigger GGG's 300s/1800s penalty ban.
+                if penalty >= 300 or period >= 120:
+                    safe_cap = max(1, max_hits - 2)
+                elif max_hits >= 4:
+                    safe_cap = max(1, max_hits - 1)
+                else:
+                    safe_cap = max_hits
+
+                steady_pace = float(period) / float(safe_cap)
+
                 if active_penalty > 0:
-                    required_wait = max(required_wait, min(float(active_penalty) + 0.5, 15.0))
-                elif cur_hits >= max_hits:
-                    # Cap proactive pacing so a long 300s window never freezes the UI
-                    required_wait = max(required_wait, min(float(period) + 0.5, 12.0))
+                    pen = float(active_penalty) + 1.0
+                    required_wait = max(required_wait, pen)
+                    penalty_wait = max(penalty_wait, pen)
+                elif cur_hits >= safe_cap:
+                    # Wait until enough requests actually age out of this sliding window (never
+                    # cap blindly to 12s, which previously caused request #max_hits+1 -> 1800s ban!).
+                    recent = [t for t in hist_snapshot if (now - t) < float(period)]
+                    slots_needed = (cur_hits - safe_cap) + 1
+                    if len(recent) >= slots_needed and len(recent) >= max(1, cur_hits - 2):
+                        expire_at = recent[slots_needed - 1] + float(period) + 1.5
+                        exact_wait = max(steady_pace, expire_at - now)
+                    elif cur_hits >= max_hits:
+                        # External hits filled the window and we don't know their exact timestamps
+                        exact_wait = max(steady_pace * 2.0, min(float(period) + 1.0, 45.0))
+                    else:
+                        exact_wait = max(steady_pace * 1.25, min(float(period) * 0.25, 30.0))
+                    required_wait = max(required_wait, exact_wait)
+                elif period >= 60:
+                    # Smooth progressive pacing on long windows so large shop audits stay fast on
+                    # small batches (<45% full) and cruise sustainably without hitting the ceiling.
+                    fill_ratio = float(cur_hits) / float(max_hits)
+                    if fill_ratio >= 0.70:
+                        required_wait = max(required_wait, steady_pace * 1.08)
+                    elif fill_ratio >= 0.45:
+                        required_wait = max(required_wait, max(2.0, steady_pace * 0.65))
                 elif max_hits >= 2 and cur_hits >= max_hits - 1:
-                    pace = min(6.0, max(2.0, float(period) / float(max_hits)))
+                    pace = min(6.0, max(2.0, steady_pace))
                     required_wait = max(required_wait, pace)
                 elif max_hits >= 4 and cur_hits >= max_hits - 2:
-                    pace = min(3.5, float(period) / float(max_hits))
+                    pace = min(3.5, steady_pace)
                     required_wait = max(required_wait, pace)
+
                 status_parts.append(f"{cur_hits}/{max_hits} ({period}s)")
 
         with self._lock:
             prev = self._next_allowed_by_bucket.get(bucket, 0.0)
             self._next_allowed_by_bucket[bucket] = max(prev, now + required_wait)
+            if penalty_wait > 0:
+                prev_pen = self._penalty_until_by_bucket.get(bucket, 0.0)
+                self._penalty_until_by_bucket[bucket] = max(prev_pen, now + penalty_wait)
             if status_parts:
-                self.last_status = "Rate: " + ", ".join(status_parts[:2])
+                self.last_status = "Rate: " + ", ".join(status_parts[:3])
 
     @staticmethod
     def _parse_triples(raw: str) -> List[Tuple[int, int, int]]:
@@ -745,6 +822,7 @@ class PoE2TradeClient:
 
         for attempt in range(2):
             self.rate_limiter.wait_if_needed(bucket=bucket, status_cb=status_cb)
+            self.rate_limiter.record_request(bucket=bucket)
             req = urllib.request.Request(
                 url,
                 data=data,
@@ -779,7 +857,7 @@ class PoE2TradeClient:
                             time.sleep(min(rem, 0.5))
                         continue
                     raise TradeAPIError(
-                        f"GGG rate limit (wait ~{int(wait_s)}s) — click Re-check shortly or add POESESSID in Settings.",
+                        f"GGG rate limit (wait ~{self.rate_limiter._format_wait(wait_s)}) — click Re-check shortly or add POESESSID in Settings.",
                         status_code=429,
                     ) from exc
 

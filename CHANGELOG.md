@@ -2,6 +2,13 @@
 
 All notable changes to **PoE 2 Price Companion** are documented in this file.
 
+## [1.6.1] - 2026-12-25
+### Fixed
+- **Prevented 1800s (30-Minute) Rate-Limit Penalty Jumps**: Upgraded `RateLimiter` to full sliding-window timestamp tracking:
+  - Keeps 2 slots of safety headroom on heavy-penalty/long windows (`penalty >= 300s` or `period >= 120s`, such as `30:300:1800`) and waits for the exact oldest slot to age out instead of blindly firing after 12s.
+  - Smoothly ramps pacing on large batches (**Audit Entire Shop** / **Audit All Stale**) while keeping normal 1–12 item appraisals at full speed.
+  - Formats waits ≥60s cleanly as `Xm Ys` and fails fast with a readable countdown if an external `>60s` GGG cooldown is already active instead of freezing the queue silently.
+
 ## [1.6.0] - 2026-12-25
 ### Added
 - **Shop Reprice Audit Mode (100% ToS-Safe)**: Audit and reprice your Merchant Shop without pulling items out in-game:
