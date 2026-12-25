@@ -45,9 +45,11 @@ from .item_compare import (
 from .parser import ParsedItem, is_poe2_item_text, parse_item_text
 from .pricing import (
     PriceEstimate,
+    compute_reprice_delta,
     estimate_price,
     format_compact_ex,
     format_currency_equivalents,
+    format_listed_price,
     get_value_tier,
     nudge_estimate,
 )
@@ -245,6 +247,9 @@ class QueueEntry:
     error_message: str = ""
     done: bool = False
     added_at: str = field(default_factory=lambda: datetime.now().strftime("%H:%M:%S"))
+    listed_amount: float = 0.0
+    listed_currency: str = ""
+    listed_stash: str = ""
 
 
 def _age_hours(indexed_iso: str) -> Optional[float]:
@@ -2869,6 +2874,7 @@ class PoE2CompanionApp:
         self.q_remove_btn = self._small_btn(q_actions, "Remove", self._remove_selected)
         self.q_remove_btn.pack(side="left", padx=(0, 6))
         self._small_btn(q_actions, "Clear Dump", self._clear_dump_items).pack(side="left", padx=(0, 6))
+        self._small_btn(q_actions, "Skip Fair", self._skip_fair_shop_items).pack(side="left", padx=(0, 6))
         self._small_btn(q_actions, "Clear", self._clear_queue).pack(side="left", padx=(0, 6))
         self.q_export_btn = self._small_btn(q_actions, "Export CSV", self._export_csv)
         self.q_export_btn.pack(side="right")
@@ -2987,6 +2993,19 @@ class PoE2CompanionApp:
         )
         self.insp_conv_lbl.pack(fill="x", pady=(2, 0))
 
+        # Shop Reprice Delta Banner (only shown when auditing an item from My Listings)
+        self.insp_shop_lbl = tk.Label(
+            price_box,
+            text="",
+            bg="#1b2436",
+            fg=COLORS["amber"],
+            font=("Segoe UI Semibold", 8),
+            anchor="w",
+            justify="left",
+            padx=8,
+            pady=4,
+        )
+
         # Mini Price-Cluster Distribution Bar (outliers vs cluster vs suggested)
         self.price_cluster_canvas = tk.Canvas(
             price_box,
@@ -3008,8 +3027,17 @@ class PoE2CompanionApp:
             fg=COLORS["muted"],
             font=("Segoe UI", 8),
             anchor="w",
+            justify="left",
+            wraplength=370,
         )
         self.insp_range_lbl.pack(fill="x", pady=(3, 8))
+        price_box.bind(
+            "<Configure>",
+            lambda e: (
+                self.insp_range_lbl.configure(wraplength=max(220, e.width - 28)),
+                self.insp_shop_lbl.configure(wraplength=max(220, e.width - 44)),
+            ),
+        )
 
         # Quick Price Nudge Row
         nudge_row = tk.Frame(price_box, bg=COLORS["card"])
@@ -3045,33 +3073,33 @@ class PoE2CompanionApp:
             "Copy Price",
             lambda: self._copy_selected_price("number"),
             variant="primary",
-            size="md",
+            size="sm",
         )
-        self.copy_num_btn.pack(side="left", padx=(0, 6))
+        self.copy_num_btn.pack(side="left", padx=(0, 4))
 
         self.copy_note_btn = make_button(
             copy_row,
             "~price Note",
             lambda: self._copy_selected_price("note"),
             variant="ghost",
-            size="md",
+            size="sm",
         )
-        self.copy_note_btn.pack(side="left", padx=(0, 6))
+        self.copy_note_btn.pack(side="left", padx=(0, 4))
 
         make_button(
             copy_row,
             "Copy Name",
             self._copy_selected_name,
             variant="secondary",
-            size="md",
-        ).pack(side="left", padx=(0, 6))
+            size="sm",
+        ).pack(side="left", padx=(0, 4))
 
         self.open_trade_btn = make_button(
             copy_row,
             "poe2trade ↗",
             self._open_selected_trade_url,
             variant="accent_text",
-            size="md",
+            size="sm",
         )
         self.open_trade_btn.pack(side="right")
 
@@ -3857,15 +3885,33 @@ class PoE2CompanionApp:
             return None
         return self.ingest_parsed_item(parsed)
 
-    def ingest_parsed_item(self, parsed: ParsedItem) -> QueueEntry:
+    def ingest_parsed_item(
+        self,
+        parsed: ParsedItem,
+        *,
+        listed_amount: float = 0.0,
+        listed_currency: str = "",
+        listed_stash: str = "",
+    ) -> QueueEntry:
         # Deduplicate already-queued identical copy
         for existing in self.entries:
             if existing.item.fingerprint == parsed.fingerprint:
+                if listed_amount > 0 and listed_currency:
+                    existing.listed_amount = listed_amount
+                    existing.listed_currency = listed_currency
+                    existing.listed_stash = listed_stash
+                    self._refresh_entry_ui(existing.entry_id)
                 self._select_entry(existing.entry_id)
                 self._set_status(f"Already in queue: {parsed.display_name} (click Re-check to refresh)")
                 return existing
 
-        entry = QueueEntry(entry_id=self._next_entry_id, item=parsed)
+        entry = QueueEntry(
+            entry_id=self._next_entry_id,
+            item=parsed,
+            listed_amount=listed_amount,
+            listed_currency=listed_currency,
+            listed_stash=listed_stash,
+        )
         self._next_entry_id += 1
         self.entries.append(entry)
         self.entries_by_id[entry.entry_id] = entry
@@ -3894,6 +3940,9 @@ class PoE2CompanionApp:
                 error_message=row["error_message"],
                 done=row["done"],
                 added_at=row["added_at"] or datetime.now().strftime("%H:%M:%S"),
+                listed_amount=float(row.get("listed_amount", 0.0) or 0.0),
+                listed_currency=str(row.get("listed_currency", "") or ""),
+                listed_stash=str(row.get("listed_stash", "") or ""),
             )
             self._next_entry_id += 1
             self.entries.append(entry)
@@ -4236,6 +4285,22 @@ class PoE2CompanionApp:
         # Action Row
         act = tk.Frame(self.listings_tab_frame, bg=COLORS["bg"], pady=8)
         act.pack(fill="x")
+
+        make_button(
+            act,
+            "Audit All Stale",
+            self._audit_stale_my_listings,
+            variant="primary",
+            size="sm",
+        ).pack(side="left", padx=(0, 6))
+
+        make_button(
+            act,
+            "Audit Entire Shop",
+            self._audit_all_my_listings,
+            variant="secondary",
+            size="sm",
+        ).pack(side="left", padx=(0, 6))
 
         make_button(
             act,
@@ -4713,27 +4778,62 @@ class PoE2CompanionApp:
             self._write_clipboard(ml.name)
             self._set_status(f"Copied '{ml.name}' to clipboard (paste into PoE 2 stash search!)")
 
+    def _queue_my_listings_for_audit(self, targets: List[MyListing], source_label: str) -> None:
+        if not targets:
+            self._set_status(f"No {source_label} found to audit.")
+            return
+        batch: List[Tuple[ParsedItem, MyListing]] = []
+        for ml in targets:
+            parsed = parsed_item_from_my_listing(ml)
+            if parsed:
+                batch.append((parsed, ml))
+        if not batch:
+            self._set_status(f"Could not parse any {source_label} for re-pricing.")
+            return
+        self._switch_tab("queue")
+        first_entry: Optional[QueueEntry] = None
+        for parsed, ml in batch:
+            entry = self.ingest_parsed_item(
+                parsed,
+                listed_amount=ml.amount,
+                listed_currency=ml.currency,
+                listed_stash=ml.stash_name,
+            )
+            if first_entry is None:
+                first_entry = entry
+        if first_entry is not None:
+            self._select_entry(first_entry.entry_id)
+        self._set_status(
+            f"Auditing {len(batch)} {source_label} in Queue — click 'Skip Fair' once priced to focus only on items needing changes."
+        )
+
+    def _audit_stale_my_listings(self) -> None:
+        if not self.my_listings:
+            self._set_status("Click '↻ Refresh My Listings' first to load your shop.")
+            return
+        stale = [
+            ml
+            for ml in self.my_listings
+            if (_age_hours(ml.indexed) or 0.0) >= float(self.config.stale_hours)
+        ]
+        if not stale:
+            self._set_status(f"No stale listings (>{self.config.stale_hours}h) to audit right now.")
+            return
+        self._queue_my_listings_for_audit(stale, f"stale listing(s) (>{self.config.stale_hours}h)")
+
+    def _audit_all_my_listings(self) -> None:
+        if not self.my_listings:
+            self._set_status("Click '↻ Refresh My Listings' first to load your shop.")
+            return
+        self._queue_my_listings_for_audit(list(self.my_listings), "shop listing(s)")
+
     def _reprice_selected_my_listing(self) -> None:
         sel = self.my_listings_tree.selection()
         if not sel:
             self._set_status("Select one or more of your listings first.")
             return
-        parsed_batch: List[ParsedItem] = []
-        for lid in sel:
-            ml = self.my_listings_by_id.get(lid)
-            if not ml:
-                continue
-            parsed = parsed_item_from_my_listing(ml)
-            if parsed:
-                parsed_batch.append(parsed)
-        if not parsed_batch:
-            self._set_status("Could not parse the selected listing(s) for re-pricing.")
-            return
-        self._switch_tab("queue")
-        for parsed in parsed_batch:
-            self.ingest_parsed_item(parsed)
-        if len(parsed_batch) > 1:
-            self._set_status(f"Queued {len(parsed_batch)} listings from My Listings for re-pricing.")
+        targets = [self.my_listings_by_id[lid] for lid in sel if lid in self.my_listings_by_id]
+        self._queue_my_listings_for_audit(targets, "selected listing(s)")
 
     # ------------------------------------------------------------------
     # Queue & Inspector Rendering
@@ -4741,6 +4841,12 @@ class PoE2CompanionApp:
     def _row_values(self, entry: QueueEntry) -> Tuple[str, ...]:
         div_rate = float(self.config.currency_rates.get("divine", 120.0) or 120.0)
         price_str = entry.estimate.format_display(div_rate) if entry.estimate else "—"
+        if entry.estimate and entry.listed_amount > 0 and entry.listed_currency:
+            delta = compute_reprice_delta(
+                entry.listed_amount, entry.listed_currency, entry.estimate, self.config
+            )
+            if delta:
+                price_str = f"{price_str} ({delta['short_tag']})"
         range_str = entry.estimate.format_range(div_rate) if entry.estimate else "—"
         comps_str = str(entry.search_result.total_matches) if entry.search_result else "—"
         tier_str = get_value_tier(entry.estimate, self.config)[0] if entry.estimate else "—"
@@ -5402,6 +5508,40 @@ class PoE2CompanionApp:
             self.insp_range_lbl.configure(text=note)
             self.copy_num_btn.configure(text="Copy Price")
 
+        # Update Shop Reprice Delta Banner (only visible for Merchant Shop audit entries)
+        if entry.listed_amount > 0 and entry.listed_currency:
+            tab_prefix = f"Tab: {entry.listed_stash}  ·  " if entry.listed_stash and entry.listed_stash != "—" else ""
+            listed_lbl = format_listed_price(entry.listed_amount, entry.listed_currency)
+            delta = (
+                compute_reprice_delta(
+                    entry.listed_amount, entry.listed_currency, entry.estimate, self.config
+                )
+                if entry.estimate
+                else None
+            )
+            if delta:
+                div_rate = float(self.config.currency_rates.get("divine", 120.0) or 120.0)
+                new_lbl = entry.estimate.format_display(div_rate) if entry.estimate else "—"
+                act = delta["action"]
+                fg = COLORS["amber"] if act == "lower" else (COLORS["green"] if act == "raise" else COLORS["muted"])
+                bg = "#2b2212" if act == "lower" else ("#122e23" if act == "raise" else COLORS["panel"])
+                self.insp_shop_lbl.configure(
+                    text=f"{tab_prefix}Listed: {listed_lbl}  →  Now: {new_lbl} ({delta['guidance']})",
+                    fg=fg,
+                    bg=bg,
+                )
+            else:
+                self.insp_shop_lbl.configure(
+                    text=f"{tab_prefix}Currently listed at {listed_lbl}",
+                    fg=COLORS["accent"],
+                    bg="#182236",
+                )
+            if not self.insp_shop_lbl.winfo_manager():
+                self.insp_shop_lbl.pack(fill="x", pady=(4, 0), before=self.price_cluster_canvas)
+        else:
+            if self.insp_shop_lbl.winfo_manager():
+                self.insp_shop_lbl.pack_forget()
+
         # Rebuild mod checkboxes
         for child in self.mods_inner.winfo_children():
             child.destroy()
@@ -5563,6 +5703,13 @@ class PoE2CompanionApp:
                 div_eq = est.suggested_exalted / div_rate
                 div_str = f"{div_eq:.2f}".rstrip("0").rstrip(".")
                 hud_meta = f"≈ {div_str} div · {est.confidence}"
+            if entry.listed_amount > 0 and entry.listed_currency:
+                delta = compute_reprice_delta(
+                    entry.listed_amount, entry.listed_currency, est, self.config
+                )
+                if delta:
+                    tab_tag = f"[{entry.listed_stash}] " if entry.listed_stash and entry.listed_stash != "—" else ""
+                    hud_meta = f"{tab_tag}Was {delta['listed_label']} ({delta['short_tag']})"
             self.hud_meta_lbl.configure(text=hud_meta)
             t_lbl, t_fg, t_bg = get_value_tier(est, self.config)
             self.hud_tier_lbl.configure(text=t_lbl, fg=t_fg, bg=t_bg)
@@ -5674,9 +5821,15 @@ class PoE2CompanionApp:
             if self.config.auto_copy_item_name:
                 name = next_entry.item.stash_search_name
                 self._write_clipboard(name)
-                price_hint = f" ({next_entry.estimate.display_price})" if next_entry.estimate else ""
+                div_rate = float(self.config.currency_rates.get("divine", 120.0) or 120.0)
+                price_hint = f" ({next_entry.estimate.format_display(div_rate)})" if next_entry.estimate else ""
+                tab_hint = (
+                    f" [{next_entry.listed_stash}]"
+                    if next_entry.listed_stash and next_entry.listed_stash != "—"
+                    else ""
+                )
                 self._set_status(
-                    f"{prefix} Next: {next_entry.item.display_name}{price_hint} — copied name '{name}' for Ctrl+F search"
+                    f"{prefix} Next{tab_hint}: {next_entry.item.display_name}{price_hint} — copied '{name}' for Ctrl+F (Alt+E copies price)"
                 )
             elif next_entry.estimate:
                 text = (
@@ -5816,6 +5969,8 @@ class PoE2CompanionApp:
             self.insp_conf_lbl.configure(text="", bg=COLORS["card"])
             self.insp_tier_lbl.configure(text="", bg=COLORS["card"])
             self.insp_conv_lbl.configure(text="")
+            if self.insp_shop_lbl.winfo_manager():
+                self.insp_shop_lbl.pack_forget()
             self.insp_range_lbl.configure(text="")
             self._populate_comps_tree([])
             self._render_price_cluster(None)
@@ -5825,6 +5980,50 @@ class PoE2CompanionApp:
         self._set_status(
             f"Cleared {len(dump_entries)} DUMP item(s) (≤ {self.config.dump_threshold_ex:g} ex)."
         )
+
+    def _skip_fair_shop_items(self) -> None:
+        """Mark already-fair shop-audit items (±15%) Done ✓ and jump to the first item needing repricing."""
+        fair_count = 0
+        first_needs: Optional[QueueEntry] = None
+        for entry in self.entries:
+            if entry.done or entry.estimate is None or entry.listed_amount <= 0 or not entry.listed_currency:
+                continue
+            delta = compute_reprice_delta(
+                entry.listed_amount, entry.listed_currency, entry.estimate, self.config
+            )
+            if delta is None:
+                continue
+            if not delta["needs_reprice"]:
+                entry.done = True
+                fair_count += 1
+                self._refresh_entry_ui(entry.entry_id)
+            elif first_needs is None:
+                first_needs = entry
+
+        if fair_count == 0 and first_needs is None:
+            self._set_status(
+                "No priced shop-audit items within ±15% to skip (use Audit All Stale / Audit Entire Shop in My Listings)."
+            )
+            return
+
+        if first_needs is not None:
+            self._select_entry(first_needs.entry_id)
+            if self.config.auto_copy_item_name:
+                self._write_clipboard(first_needs.item.stash_search_name)
+            tab_hint = (
+                f" [{first_needs.listed_stash}]"
+                if first_needs.listed_stash and first_needs.listed_stash != "—"
+                else ""
+            )
+            self._set_status(
+                f"Skipped {fair_count} fair item(s) (±15%) — Next to reprice{tab_hint}: {first_needs.item.display_name} (name copied for Ctrl+F, Alt+E copies price)"
+            )
+        else:
+            self._set_status(
+                f"Skipped {fair_count} fair item(s) (±15%) — all remaining shop items look fairly priced ✓"
+            )
+        self._refresh_selection_ui()
+        self._save_queue()
 
     def _clear_queue(self) -> None:
         if not self.entries:
@@ -5840,6 +6039,8 @@ class PoE2CompanionApp:
         self.insp_conf_lbl.configure(text="", bg=COLORS["card"])
         self.insp_tier_lbl.configure(text="", bg=COLORS["card"])
         self.insp_conv_lbl.configure(text="")
+        if self.insp_shop_lbl.winfo_manager():
+            self.insp_shop_lbl.pack_forget()
         self.insp_range_lbl.configure(text="")
         self.hud_item_lbl.configure(text="Waiting for Ctrl+C item...", fg=COLORS["text"])
         self.hud_price_lbl.configure(text="—", fg=COLORS["gold_bright"])

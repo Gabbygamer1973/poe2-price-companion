@@ -39,6 +39,9 @@ def save_queue_state(entries: List[Any], path: Path = QUEUE_STATE_PATH) -> None:
                 "error_message": e.error_message,
                 "done": bool(e.done),
                 "added_at": e.added_at,
+                "listed_amount": float(getattr(e, "listed_amount", 0.0) or 0.0),
+                "listed_currency": str(getattr(e, "listed_currency", "") or ""),
+                "listed_stash": str(getattr(e, "listed_stash", "") or ""),
                 "search_result": sr_dict,
                 "estimate": est_dict,
             }
@@ -105,6 +108,9 @@ def load_queue_state(path: Path = QUEUE_STATE_PATH) -> List[Dict[str, Any]]:
                 "error_message": str(row.get("error_message", "")),
                 "done": bool(row.get("done", False)),
                 "added_at": str(row.get("added_at", "")),
+                "listed_amount": float(row.get("listed_amount", 0.0) or 0.0),
+                "listed_currency": str(row.get("listed_currency", "") or ""),
+                "listed_stash": str(row.get("listed_stash", "") or ""),
                 "search_result": sr,
                 "estimate": est,
             }

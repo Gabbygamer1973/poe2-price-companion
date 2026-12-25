@@ -2,6 +2,17 @@
 
 All notable changes to **PoE 2 Price Companion** are documented in this file.
 
+## [1.6.0] - 2026-12-25
+### Added
+- **Shop Reprice Audit Mode (100% ToS-Safe)**: Audit and reprice your Merchant Shop without pulling items out in-game:
+  - Added **Audit All Stale** and **Audit Entire Shop** buttons in **My Listings** to queue your live shop listings with their current listed price and stash tab attached.
+  - Shows **Old vs. New Price Deltas** (`-38%`, `Fair ✓`, `+100%`) directly in the Queue table, a color-coded **Shop Reprice Banner** in the Inspector, and shop tab + old price in Compact HUD.
+  - Added 1-click **Skip Fair** button in the Queue action bar to mark items already within **±15%** of their listed price as Done ✓ and jump straight to the first item needing repricing (auto-copying its name for `Ctrl+F` search; press `Alt+E` to copy the new price and `Alt+D` to advance).
+
+### Improved
+- **HTTP 502 / 503 / 504 Resilience**: Automatically retries transient GGG `poe2trade` server blips once before surfacing a clear server-unavailable message.
+- **Inspector Layout Polish**: Tightened copy-row buttons and added dynamic text wrapping on the Range line so `poe2trade ↗` and conversion notes never clip on narrower window widths.
+
 ## [1.5.2] - 2026-12-21
 ### Fixed
 - **False "Item Sold!" Popups**: Overhauled My Listings sold-item detection with 5 layers of protection:

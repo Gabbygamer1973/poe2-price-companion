@@ -245,6 +245,35 @@ class TestPricing(unittest.TestCase):
         self.assertEqual(est.suggested_currency, "some-new-orb")
         self.assertEqual(est.suggested_amount, 5.0)
 
+    def test_compute_reprice_delta_lower_raise_fair_and_cross_currency(self):
+        from poe2_companion.pricing import PriceEstimate, compute_reprice_delta
+
+        cfg = AppConfig()
+        cfg.currency_rates["divine"] = 200.0
+
+        est_25 = PriceEstimate(25.0, "exalted", 25.0, 20.0, 25.0, 30.0, 5, 5, "High")
+        # Overpriced (40 ex -> 25 ex = -37.5%) -> Lower
+        d_low = compute_reprice_delta(40.0, "exalted", est_25, cfg)
+        assert d_low is not None
+        self.assertEqual(d_low["action"], "lower")
+        self.assertTrue(d_low["needs_reprice"])
+        self.assertIn("-38%", str(d_low["short_tag"]))
+
+        # Fair within ±15% (27 ex -> 25 ex = -7.4%) -> Fair
+        d_fair = compute_reprice_delta(27.0, "exalted", est_25, cfg)
+        assert d_fair is not None
+        self.assertEqual(d_fair["action"], "fair")
+        self.assertFalse(d_fair["needs_reprice"])
+        self.assertEqual(d_fair["short_tag"], "Fair ✓")
+
+        # Underpriced cross-currency (100 ex -> 1 div = 200 ex = +100%) -> Raise
+        est_1div = PriceEstimate(1.0, "divine", 200.0, 180.0, 200.0, 220.0, 5, 5, "High")
+        d_raise = compute_reprice_delta(100.0, "exalted", est_1div, cfg)
+        assert d_raise is not None
+        self.assertEqual(d_raise["action"], "raise")
+        self.assertTrue(d_raise["needs_reprice"])
+        self.assertIn("+100%", str(d_raise["short_tag"]))
+
 
 if __name__ == "__main__":
     unittest.main()

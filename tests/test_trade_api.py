@@ -121,6 +121,41 @@ Item Level: 79
         self.assertIsNone(extract_poesessid("Item Class: Boots\nRarity: Rare"))
         self.assertIsNone(extract_poesessid("too_short_12345"))
 
+    def test_http_503_retries_once_and_surfaces_friendly_outage_error(self):
+        import io
+        import tempfile
+        import urllib.error
+        from pathlib import Path
+        from unittest import mock
+
+        from poe2_companion.config import AppConfig
+        from poe2_companion.trade_api import PoE2TradeClient, TradeAPIError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = PoE2TradeClient(AppConfig(), cache_dir=Path(tmp))
+            calls = {"n": 0}
+
+            def fake_urlopen(_req, timeout=15.0):
+                calls["n"] += 1
+                raise urllib.error.HTTPError(
+                    "https://www.pathofexile.com/api/trade2/search/poe2/Standard",
+                    503,
+                    "Service Unavailable",
+                    hdrs={},
+                    fp=io.BytesIO(b'{"error":{"code":7,"message":"Temporarily Unavailable"}}'),
+                )
+
+            with (
+                mock.patch("urllib.request.urlopen", side_effect=fake_urlopen),
+                mock.patch("time.sleep"),
+            ):
+                with self.assertRaises(TradeAPIError) as ctx:
+                    client._request_json("GET", "/api/trade2/data/leagues")
+
+            self.assertEqual(calls["n"], 2)
+            self.assertEqual(ctx.exception.status_code, 503)
+            self.assertIn("temporarily unavailable", str(ctx.exception).lower())
+
 
 if __name__ == "__main__":
     unittest.main()

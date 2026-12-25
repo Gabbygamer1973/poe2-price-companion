@@ -790,6 +790,23 @@ class PoE2TradeClient:
                         status_code=403,
                     ) from exc
 
+                if exc.code in (502, 503, 504):
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    try:
+                        wait_s = min(6.0, max(1.5, float(retry_after))) if retry_after else 2.5
+                    except ValueError:
+                        wait_s = 2.5
+                    if attempt == 0:
+                        if status_cb:
+                            status_cb(f"poe2trade HTTP {exc.code} — retrying in {wait_s:.0f}s...")
+                        time.sleep(wait_s)
+                        continue
+                    raise TradeAPIError(
+                        f"GGG's poe2trade servers are temporarily unavailable (HTTP {exc.code}). "
+                        "Wait a moment and click Re-check.",
+                        status_code=exc.code,
+                    ) from exc
+
                 detail = ""
                 try:
                     parsed_err = json.loads(err_body)

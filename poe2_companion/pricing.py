@@ -468,3 +468,66 @@ def nudge_estimate(
         stack_size=estimate.stack_size,
         note=estimate.note,
     )
+
+
+def format_listed_price(amount: float, currency: str) -> str:
+    """Format an existing shop listing price compactly (e.g. '40 ex', '1.5 div')."""
+    if amount <= 0 or not currency:
+        return "Unpriced"
+    cur = currency.lower()
+    lbl = CURRENCY_SHORT_LABELS.get(cur, cur)
+    amt_str = str(int(round(amount))) if abs(amount - round(amount)) < 1e-6 else f"{amount:.2f}".rstrip("0").rstrip(".")
+    return f"{amt_str} {lbl}"
+
+
+def compute_reprice_delta(
+    listed_amount: float,
+    listed_currency: str,
+    estimate: Optional[PriceEstimate],
+    config: AppConfig,
+    *,
+    fair_band_pct: float = 15.0,
+) -> Optional[Dict[str, object]]:
+    """Compare a Merchant Shop item's current listed price against a fresh market estimate.
+
+    Returns None when the item has no current listed price, no estimate, or unmapped currency.
+    """
+    if listed_amount <= 0 or not listed_currency or estimate is None:
+        return None
+    rates = config.currency_rates
+    listed_ex = to_exalted(listed_amount, listed_currency, rates)
+    new_ex = estimate.suggested_exalted
+    if new_ex <= 0:
+        new_ex = to_exalted(estimate.suggested_amount, estimate.suggested_currency, rates) or 0.0
+    if listed_ex is None or listed_ex <= 0 or new_ex <= 0:
+        return None
+
+    delta_ex = new_ex - listed_ex
+    delta_pct = (delta_ex / listed_ex) * 100.0
+    if abs(delta_pct) < fair_band_pct:
+        action = "fair"
+        short_tag = "Fair ✓"
+        guidance = "Fair ✓ — skip"
+        needs_reprice = False
+    elif delta_pct < 0:
+        action = "lower"
+        short_tag = f"{delta_pct:+.0f}%"
+        guidance = f"{delta_pct:+.0f}% — Lower price"
+        needs_reprice = True
+    else:
+        action = "raise"
+        short_tag = f"{delta_pct:+.0f}%"
+        guidance = f"{delta_pct:+.0f}% — Raise price!"
+        needs_reprice = True
+
+    return {
+        "listed_ex": listed_ex,
+        "new_ex": new_ex,
+        "delta_ex": delta_ex,
+        "delta_pct": delta_pct,
+        "action": action,
+        "short_tag": short_tag,
+        "guidance": guidance,
+        "needs_reprice": needs_reprice,
+        "listed_label": format_listed_price(listed_amount, listed_currency),
+    }
